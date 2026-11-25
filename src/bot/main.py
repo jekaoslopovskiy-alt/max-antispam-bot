@@ -18,16 +18,27 @@ from bot.llm_classifier import DeepSeekAdClassifier
 from bot.storage import ModerationStorage
 
 logger = logging.getLogger(__name__)
+action_logger = logging.getLogger("bot.actions")
 
 
-def configure_logging(log_file: Path, log_level: str) -> None:
-    """Настраивает логирование всех действий бота в консоль и в ротируемый файл."""
+def configure_logging(
+    log_file: Path,
+    log_level: str,
+    actions_log_file: Path | None = None,
+) -> None:
+    """Настраивает логирование в консоль, технический bot.log и журнал действий actions.log."""
     log_file.parent.mkdir(parents=True, exist_ok=True)
+    resolved_actions = actions_log_file or (log_file.parent / "actions.log")
+    resolved_actions.parent.mkdir(parents=True, exist_ok=True)
+
     level = getattr(logging, log_level, logging.INFO)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    action_fmt = logging.Formatter("%(asctime)s | %(message)s")
 
     root = logging.getLogger()
     root.setLevel(level)
+    for h in list(root.handlers):
+        h.close()
     root.handlers.clear()
 
     console_handler = logging.StreamHandler()
@@ -45,6 +56,22 @@ def configure_logging(log_file: Path, log_level: str) -> None:
 
     root.addHandler(console_handler)
     root.addHandler(file_handler)
+
+    for h in list(action_logger.handlers):
+        h.close()
+    action_logger.handlers.clear()
+    action_logger.setLevel(logging.INFO)
+    action_logger.propagate = True
+
+    actions_handler = RotatingFileHandler(
+        filename=str(resolved_actions),
+        maxBytes=10 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    actions_handler.setLevel(logging.INFO)
+    actions_handler.setFormatter(action_fmt)
+    action_logger.addHandler(actions_handler)
 
 
 async def _weekly_report_loop(
@@ -72,14 +99,14 @@ async def _maintenance_loop(
                 cache_ttl_hours=cfg.llm_cache_ttl_hours,
                 media_backup_dir=cfg.media_backup_dir,
             )
-            logger.info("MAINTENANCE_PRUNE %s", pruned)
+            action_logger.info("MAINTENANCE_PRUNE %s", pruned)
         except Exception as exc:
             logger.warning("MAINTENANCE_PRUNE_FAILED err=%s", exc)
 
 
 async def run_bot(config: AppConfig | None = None) -> None:
     cfg = config or AppConfig.from_env()
-    configure_logging(cfg.log_file, cfg.log_level)
+    configure_logging(cfg.log_file, cfg.log_level, cfg.actions_log_file)
 
     storage = ModerationStorage(cfg.database_path, cfg)
     flood_detector = FloodDetector()
@@ -97,8 +124,8 @@ async def run_bot(config: AppConfig | None = None) -> None:
     maint_task: asyncio.Task[None] | None = None
     try:
         me = await bot.get_me()
-        logger.info(
-            "Запуск бота: %s (@%s, id=%s), editorial_chat_id=%s, LLM=%s (%s), log_file=%s",
+        action_logger.info(
+            "BOT_STARTED name=%r username=@%s id=%s editorial_chat_id=%s llm=%s (%s) log=%s actions_log=%s",
             me.first_name,
             me.username,
             me.user_id,
@@ -106,6 +133,7 @@ async def run_bot(config: AppConfig | None = None) -> None:
             cfg.openai_model if llm_classifier.is_configured else "disabled",
             cfg.default_llm_mode,
             cfg.log_file,
+            cfg.actions_log_file,
         )
 
         try:
@@ -145,7 +173,7 @@ async def run_bot(config: AppConfig | None = None) -> None:
         await bot.delete_webhook()
         await dp.start_polling(bot)
     finally:
-        logger.info("Остановка бота и освобождение ресурсов.")
+        action_logger.info("BOT_STOPPED освобождение ресурсов")
         for bg_task in (report_task, maint_task):
             if bg_task is not None:
                 bg_task.cancel()

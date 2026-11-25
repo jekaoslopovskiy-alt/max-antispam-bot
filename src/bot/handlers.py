@@ -57,6 +57,14 @@ from bot.storage import DeletedIncident, FeedbackExample, ModerationStorage
 from bot.url_checker import UrlChecker
 
 logger = logging.getLogger(__name__)
+action_logger = logging.getLogger("bot.actions")
+
+
+def _log_snippet(text: str, limit: int = 80) -> str:
+    clean = " ".join((text or "").split())
+    if len(clean) > limit:
+        return clean[:limit] + "…"
+    return clean
 
 _ADMIN_CACHE_TTL_SECONDS = 300.0
 _MAX_REPORT_TEXT_LEN = 2500
@@ -548,6 +556,12 @@ class ModerationController:
         )
         atts: list[Any] = [kb.as_markup()]
         await bot.send_message(chat_id=chat_id, text=card, attachments=atts)
+        action_logger.info(
+            "EDITORIAL_FORWARD_CARD author_id=%s author=%r text=%r",
+            fwd_uid,
+            fwd_name,
+            _log_snippet(fwd_text),
+        )
 
     def _is_editorial_chat(self, chat_id: int | None) -> bool:
         return (
@@ -602,7 +616,7 @@ class ModerationController:
         text = format_quality_report(report)
         try:
             await bot.send_message(chat_id=editorial_id, text=text)
-            logger.info("QUALITY_REPORT_SENT days=%s deletions=%s", days, report["deletions_total"])
+            action_logger.info("QUALITY_REPORT_SENT days=%s deletions=%s", days, report["deletions_total"])
         except Exception as exc:
             logger.warning("QUALITY_REPORT_FAILED err=%s", exc)
 
@@ -625,7 +639,7 @@ class ModerationController:
         if cas_entry is not None and policy.cas_auto_kick:
             try:
                 await bot.kick_chat_member(chat_id=chat_id, user_id=user.user_id, block=policy.block_on_kick)
-                logger.info(
+                action_logger.info(
                     "CAS_JOIN_KICK chat=%s (%r) user=%s reason=%r",
                     chat_id,
                     chat_title,
@@ -646,7 +660,13 @@ class ModerationController:
                 logger.warning("CAS_JOIN_KICK_FAILED chat=%s user=%s err=%s", chat_id, user.user_id, exc)
 
         raid_triggered = self.behavior.on_user_joined(chat_id, user.user_id, policy)
-        logger.info("USER_JOINED chat=%s (%r) user=%s raid_triggered=%s", chat_id, chat_title, user.user_id, raid_triggered)
+        action_logger.info(
+            "USER_JOINED chat=%s (%r) user=%s raid_triggered=%s",
+            chat_id,
+            chat_title,
+            user.user_id,
+            raid_triggered,
+        )
         if raid_triggered and self.config.editorial_chat_id:
             try:
                 await bot.send_message(
@@ -673,8 +693,8 @@ class ModerationController:
 
         user_id = sender.user_id
         if not self._is_editorial_chat(chat_id):
-            logger.info(
-                "IGNORED_COMMAND chat_id=%s user_id=%s cmd=%r (взаимодействие вне редакции запрещено)",
+            action_logger.info(
+                "IGNORED_COMMAND chat_id=%s user_id=%s cmd=%r",
                 chat_id,
                 user_id,
                 text[:80],
@@ -684,7 +704,7 @@ class ModerationController:
         parts = text.split()
         raw_cmd = parts[0].split("@", 1)[0].lower()
         args = parts[1:]
-        logger.info("EDITORIAL_COMMAND user_id=%s cmd=%r", user_id, text)
+        action_logger.info("EDITORIAL_COMMAND user_id=%s cmd=%r", user_id, text)
 
         if raw_cmd in ("/start", "/help"):
             kb = InlineKeyboardBuilder()
@@ -1176,7 +1196,7 @@ class ModerationController:
 
         if chat_type != ChatType.CHAT:
             uid = sender.user_id if sender else None
-            logger.info("IGNORED_DM user_id=%s chat_id=%s (личное общение с ботом запрещено)", uid, chat_id)
+            action_logger.info("IGNORED_DM user_id=%s chat_id=%s", uid, chat_id)
             return
 
         if chat_id is None:
@@ -1203,14 +1223,44 @@ class ModerationController:
         chat_title = await self._resolve_chat_title(bot, snapshot.chat_id, event_chat)
         policy = self.storage.get_policy(snapshot.chat_id)
         if not policy.enabled:
+            action_logger.info(
+                "MESSAGE_SKIPPED reason=mod_disabled chat=%s (%r) user=%s mid=%s",
+                snapshot.chat_id,
+                chat_title,
+                snapshot.user_id,
+                snapshot.message_id,
+            )
             return
 
         if self.storage.is_exempt_user(snapshot.chat_id, snapshot.user_id):
+            action_logger.info(
+                "MESSAGE_SKIPPED reason=exempt_user chat=%s (%r) user=%s mid=%s text=%r",
+                snapshot.chat_id,
+                chat_title,
+                snapshot.user_id,
+                snapshot.message_id,
+                _log_snippet(snapshot.text),
+            )
             return
         if policy.exempt_admins and await self.admin_cache.is_admin(bot, snapshot.chat_id, snapshot.user_id):
+            action_logger.info(
+                "MESSAGE_SKIPPED reason=chat_admin chat=%s (%r) user=%s mid=%s",
+                snapshot.chat_id,
+                chat_title,
+                snapshot.user_id,
+                snapshot.message_id,
+            )
             return
         raw_precheck_text = " ".join(p for p in (snapshot.text, *snapshot.attachment_texts) if p).strip()
         if raw_precheck_text and self.storage.matches_allowed_ad(snapshot.chat_id, raw_precheck_text):
+            action_logger.info(
+                "MESSAGE_SKIPPED reason=allowed_ad chat=%s (%r) user=%s mid=%s text=%r",
+                snapshot.chat_id,
+                chat_title,
+                snapshot.user_id,
+                snapshot.message_id,
+                _log_snippet(raw_precheck_text),
+            )
             return
 
         downloaded_media: dict[str, bytes] = {}
@@ -1410,6 +1460,14 @@ class ModerationController:
         ).strip()
         if not decision.is_violation and combined_text and self.storage.matches_allowed_ad(snapshot.chat_id, combined_text):
             self.behavior.mark_clean_message(snapshot.chat_id, snapshot.user_id)
+            action_logger.info(
+                "MESSAGE_SKIPPED reason=allowed_ad_postproc chat=%s (%r) user=%s mid=%s text=%r",
+                snapshot.chat_id,
+                chat_title,
+                snapshot.user_id,
+                snapshot.message_id,
+                _log_snippet(combined_text),
+            )
             return
 
         phones = tuple(extract_phones(combined_text))
@@ -1461,6 +1519,7 @@ class ModerationController:
             or raid_active
             or ml_uncertain
         )
+        llm_checked = False
         if (
             not decision.is_violation
             and not is_editor_approved
@@ -1469,6 +1528,7 @@ class ModerationController:
             and self.llm_classifier.is_configured
             and need_llm
         ):
+            llm_checked = True
             rag_examples = self.ml_engine.retrieve_similar_examples(combined_text, top_k=5)
             recent_ctx = (
                 self._get_recent_context(snapshot.chat_id, snapshot.user_id, snapshot.timestamp)
@@ -1496,6 +1556,18 @@ class ModerationController:
                 self._recent_messages[snapshot.chat_id].append(
                     (snapshot.timestamp, snapshot.user_id, clean_txt[:220])
                 )
+            action_logger.info(
+                "MESSAGE_ALLOWED chat=%s (%r) user=%s mid=%s edit=%s llm=%s imgs=%s urls=%s text=%r",
+                snapshot.chat_id,
+                chat_title,
+                snapshot.user_id,
+                snapshot.message_id,
+                is_edit,
+                llm_checked,
+                len(snapshot.image_urls),
+                len(resolved_urls),
+                _log_snippet(snapshot.text or ocr_joined),
+            )
             return
 
         await self._enforce_and_report(
@@ -1604,8 +1676,8 @@ class ModerationController:
             reason=decision.reason,
             action=action_taken,
         )
-        logger.info(
-            "MODERATION_ACTION chat=%s (%r) user=%s mid=%s [%s/%s]: %s -> %s (strikes=%s)",
+        action_logger.info(
+            "MODERATION_ACTION chat=%s (%r) user=%s mid=%s [%s/%s]: %s -> %s (strikes=%s) text=%r",
             snapshot.chat_id,
             chat_title,
             snapshot.user_id,
@@ -1615,6 +1687,7 @@ class ModerationController:
             decision.reason,
             action_taken,
             strikes,
+            _log_snippet(snapshot.text or ocr_text),
         )
 
         sender = message.sender
@@ -1666,7 +1739,7 @@ class ModerationController:
             ed_mid = getattr(getattr(getattr(sent, "message", None), "body", None), "mid", None)
             if ed_mid:
                 self.storage.set_incident_editorial_message(incident_id, str(ed_mid))
-            logger.info(
+            action_logger.info(
                 "EDITORIAL_REPORT_SENT incident_id=%s editorial_chat=%s ed_mid=%s",
                 incident_id,
                 editorial_id,
@@ -1998,6 +2071,7 @@ class ModerationController:
             )
             notice = f"Реклама от {uid} разрешена {dur_txt}"
             text_out = f"✅ Пользователю `{uid}` разрешена любая реклама {dur_txt} ({editor_name}, {ts_str})."
+            action_logger.info("ADPERM_USER_GRANTED uid=%s days=%s by_editor=%s (%r)", uid, days, editor_id, editor_name)
             await self._safe_callback_reply(event, editorial_chat_id, notice, text_out, new_attachments=[])
             return
 
@@ -2018,6 +2092,14 @@ class ModerationController:
             text_out = (
                 f"✅ Рекламный пост #{rule_id} разрешён {dur_txt} ({editor_name}, {ts_str}).\n"
                 f"Фрагмент: «{fwd_text[:120]}»"
+            )
+            action_logger.info(
+                "ADPERM_POST_GRANTED rule_id=%s days=%s by_editor=%s (%r) text=%r",
+                rule_id,
+                days,
+                editor_id,
+                editor_name,
+                _log_snippet(fwd_text),
             )
             await self._safe_callback_reply(event, editorial_chat_id, notice, text_out, new_attachments=[])
             return
@@ -2058,6 +2140,7 @@ class ModerationController:
             return
 
         if action == "open":
+            action_logger.info("CONTROL_PANEL_ACTION editor=%r action=open target=%s", editor_name, target_id)
             text_out, markup = await self._render_control_panel(bot, target_id)
             try:
                 await bot.send_message(chat_id=editorial_chat_id, text=text_out, attachments=[markup])
@@ -2068,6 +2151,7 @@ class ModerationController:
             return
 
         if action == "chats":
+            action_logger.info("CONTROL_PANEL_ACTION editor=%r action=chats target=%s", editor_name, target_id)
             text_out, markup = self._render_chats_picker(target_id)
             await self._safe_callback_reply(
                 event, editorial_chat_id, "Список чатов", text_out, new_attachments=[markup]
@@ -2075,6 +2159,7 @@ class ModerationController:
             return
 
         if action == "metrics":
+            action_logger.info("CONTROL_PANEL_ACTION editor=%r action=metrics days=%s", editor_name, target_id)
             text_out, markup = self._render_metrics_view(target_id)
             await self._safe_callback_reply(
                 event, editorial_chat_id, f"Метрики за {30 if target_id >= 30 else 7} дн.", text_out, new_attachments=[markup]
@@ -2082,6 +2167,7 @@ class ModerationController:
             return
 
         if action == "logs":
+            action_logger.info("CONTROL_PANEL_ACTION editor=%r action=logs target=%s", editor_name, target_id)
             text_out, markup = self._render_logs_view(target_id)
             await self._safe_callback_reply(
                 event, editorial_chat_id, "Журнал срабатываний", text_out, new_attachments=[markup]
@@ -2089,6 +2175,7 @@ class ModerationController:
             return
 
         if action == "cas":
+            action_logger.info("CONTROL_PANEL_ACTION editor=%r action=cas target=%s", editor_name, target_id)
             text_out, markup = self._render_cas_view(target_id)
             await self._safe_callback_reply(
                 event, editorial_chat_id, "Local CAS", text_out, new_attachments=[markup]
@@ -2096,6 +2183,7 @@ class ModerationController:
             return
 
         if action == "learn":
+            action_logger.info("CONTROL_PANEL_ACTION editor=%r action=learn target=%s", editor_name, target_id)
             text_out, markup = self._render_learn_view(target_id)
             await self._safe_callback_reply(
                 event, editorial_chat_id, "Обучение и списки", text_out, new_attachments=[markup]
@@ -2103,6 +2191,7 @@ class ModerationController:
             return
 
         if action == "partners":
+            action_logger.info("CONTROL_PANEL_ACTION editor=%r action=partners target=%s", editor_name, target_id)
             text_out, markup = self._render_partners_view(target_id)
             await self._safe_callback_reply(
                 event, editorial_chat_id, "Разрешённая реклама", text_out, new_attachments=[markup]
@@ -2172,7 +2261,7 @@ class ModerationController:
         else:
             return
 
-        logger.info("CONTROL_PANEL_ACTION editor=%r action=%s target=%s -> %s", editor_name, action, target_id, notice)
+        action_logger.info("CONTROL_PANEL_ACTION editor=%r action=%s target=%s -> %s", editor_name, action, target_id, notice)
         text_out, markup = await self._render_control_panel(bot, target_id)
         await self._safe_callback_reply(
             event, editorial_chat_id, notice, text_out, new_attachments=[markup]
@@ -2252,7 +2341,7 @@ class ModerationController:
                     "удалён редактором + Local CAS",
                     "editorial_kick",
                 )
-                logger.info(
+                action_logger.info(
                     "EDITORIAL_ACTION_KICK incident_id=%s chat=%s target_user=%s by_editor=%s (added to Local CAS)",
                     incident_id,
                     incident.chat_id,
@@ -2282,6 +2371,14 @@ class ModerationController:
                 incident.matched_rule,
                 "снят с Local CAS редактором",
                 "editorial_uncas",
+            )
+            action_logger.info(
+                "EDITORIAL_ACTION_UNCAS incident_id=%s chat=%s target_user=%s removed=%s by_editor=%s",
+                incident_id,
+                incident.chat_id,
+                incident.user_id,
+                removed,
+                editor_id,
             )
             status_line = (
                 f"🔓 Пользователь {incident.user_id} убран из Local CAS ({editor_name}, {ts_str})"
@@ -2327,7 +2424,7 @@ class ModerationController:
                     "возвращено редактором",
                     "editorial_restore",
                 )
-                logger.info(
+                action_logger.info(
                     "EDITORIAL_ACTION_RESTORE incident_id=%s chat=%s target_user=%s by_editor=%s",
                     incident_id,
                     incident.chat_id,
@@ -2360,7 +2457,7 @@ class ModerationController:
                 "помечено как ошибка",
                 "feedback_allow",
             )
-            logger.info(
+            action_logger.info(
                 "FEEDBACK_WRONG incident_id=%s chat=%s rule=%s by_editor=%s (allow + pHash + ML retrained)",
                 incident_id,
                 incident.chat_id,
@@ -2389,7 +2486,7 @@ class ModerationController:
                 "подтверждено редактором",
                 "feedback_block",
             )
-            logger.info(
+            action_logger.info(
                 "FEEDBACK_RIGHT incident_id=%s chat=%s rule=%s by_editor=%s (block + pHash + ML retrained)",
                 incident_id,
                 incident.chat_id,
@@ -2418,7 +2515,7 @@ class ModerationController:
                 "добавлен в исключения чата",
                 "editorial_exempt",
             )
-            logger.info(
+            action_logger.info(
                 "EDITORIAL_ACTION_EXEMPT incident_id=%s chat=%s user=%s by_editor=%s",
                 incident_id,
                 incident.chat_id,
@@ -2445,6 +2542,13 @@ class ModerationController:
                 incident.matched_rule,
                 "убран из исключений чата",
                 "editorial_unexempt",
+            )
+            action_logger.info(
+                "EDITORIAL_ACTION_UNEXEMPT incident_id=%s chat=%s user=%s by_editor=%s",
+                incident_id,
+                incident.chat_id,
+                incident.user_id,
+                editor_id,
             )
             status_line = f"🛡️ Пользователь {incident.user_id} убран из исключений ({editor_name}, {ts_str})"
             await self._safe_callback_reply(
@@ -2473,7 +2577,7 @@ class ModerationController:
                 f"домен {dom} добавлен в белый список",
                 "editorial_whitelist",
             )
-            logger.info(
+            action_logger.info(
                 "EDITORIAL_ACTION_WHITELIST incident_id=%s chat=%s domain=%s by_editor=%s",
                 incident_id,
                 incident.chat_id,
@@ -2584,7 +2688,7 @@ def register_handlers(dp: Dispatcher, controller: ModerationController) -> None:
 
     @dp.bot_started()
     async def on_bot_started(event: BotStarted) -> None:
-        logger.info(
+        action_logger.info(
             "IGNORED_BOT_STARTED chat_id=%s user_id=%s",
             event.chat_id,
             event.user.user_id if getattr(event, "user", None) else None,
@@ -2597,7 +2701,7 @@ def register_handlers(dp: Dispatcher, controller: ModerationController) -> None:
         if bot is None:
             return
         if controller._is_editorial_chat(event.chat_id):
-            logger.info("BOT_ADDED_EDITORIAL chat_id=%s", event.chat_id)
+            action_logger.info("BOT_ADDED_EDITORIAL chat_id=%s", event.chat_id)
             kb = InlineKeyboardBuilder()
             kb.row(
                 CallbackButton(
@@ -2620,12 +2724,12 @@ def register_handlers(dp: Dispatcher, controller: ModerationController) -> None:
                 logger.warning("Не удалось отправить приветствие в редакцию %s: %s", event.chat_id, exc)
         else:
             title = await controller._resolve_chat_title(bot, event.chat_id, event.chat)
-            logger.info("BOT_ADDED_MODERATED_CHAT chat_id=%s title=%r", event.chat_id, title)
+            action_logger.info("BOT_ADDED_MODERATED_CHAT chat_id=%s title=%r", event.chat_id, title)
 
     @dp.bot_removed()
     async def on_bot_removed(event: BotRemoved) -> None:
         controller.storage.remove_known_chat(event.chat_id)
-        logger.info("BOT_REMOVED chat_id=%s", event.chat_id)
+        action_logger.info("BOT_REMOVED chat_id=%s", event.chat_id)
 
     @dp.user_added()
     async def on_user_added(event: UserAdded) -> None:

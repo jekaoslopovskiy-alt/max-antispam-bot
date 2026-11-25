@@ -206,15 +206,22 @@ async def test_phash_instant_block_and_cas_join_kick(tmp_path: Path):
 
 def test_file_logging_writes_to_disk(tmp_path: Path):
     log_path = tmp_path / "logs" / "bot.log"
-    configure_logging(log_path, "INFO")
+    actions_path = tmp_path / "logs" / "actions.log"
+    configure_logging(log_path, "INFO", actions_path)
     logging.getLogger("test.audit").info("TEST_AUDIT_EVENT action=ok")
-    for h in logging.getLogger().handlers:
-        h.flush()
-        h.close()
-    logging.getLogger().handlers.clear()
+    logging.getLogger("bot.actions").info("MESSAGE_ALLOWED chat=1 user=2 text='ok'")
+    for lg in (logging.getLogger(), logging.getLogger("bot.actions")):
+        for h in lg.handlers:
+            h.flush()
+            h.close()
+        lg.handlers.clear()
 
     content = log_path.read_text(encoding="utf-8")
+    actions_content = actions_path.read_text(encoding="utf-8")
     assert "TEST_AUDIT_EVENT action=ok" in content
+    assert "MESSAGE_ALLOWED chat=1 user=2 text='ok'" in content
+    assert "MESSAGE_ALLOWED chat=1 user=2 text='ok'" in actions_content
+    assert "TEST_AUDIT_EVENT action=ok" not in actions_content
 
 
 @pytest.mark.asyncio

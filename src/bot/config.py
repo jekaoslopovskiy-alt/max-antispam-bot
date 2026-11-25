@@ -106,6 +106,7 @@ class AppConfig:
     database_path: Path = Path("data/moderation.db")
     media_backup_dir: Path = Path("data/deleted_media")
     log_file: Path = Path("logs/bot.log")
+    actions_log_file: Path = Path("logs/actions.log")
     log_level: str = "INFO"
     weekly_report_enabled: bool = True
     weekly_report_interval_hours: int = 168
@@ -229,6 +230,7 @@ class AppConfig:
             database_path=Path(os.getenv("DATABASE_PATH", "data/moderation.db").strip()),
             media_backup_dir=Path(os.getenv("MEDIA_BACKUP_DIR", "data/deleted_media").strip()),
             log_file=Path(os.getenv("LOG_FILE", "logs/bot.log").strip()),
+            actions_log_file=Path(os.getenv("ACTIONS_LOG_FILE", "logs/actions.log").strip()),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
             weekly_report_enabled=_parse_bool(os.getenv("WEEKLY_REPORT_ENABLED"), True),
             weekly_report_interval_hours=_parse_int(os.getenv("WEEKLY_REPORT_INTERVAL_HOURS"), 168),
