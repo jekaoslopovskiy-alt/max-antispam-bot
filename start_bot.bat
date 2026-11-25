@@ -10,12 +10,33 @@ set "PY_EXE=%~dp0.venv\Scripts\python.exe"
 title MAX Moderation Bot
 
 if not exist "%PY_EXE%" (
-    echo [ERROR] Virtual environment not found: "%PY_EXE%"
-    echo Create it first:
-    echo   python -m venv .venv
-    echo   .\.venv\Scripts\pip install -r requirements.txt
-    pause
-    exit /b 1
+    echo [SETUP] Virtual environment not found. Creating .venv and installing dependencies...
+    where python >nul 2>nul
+    if errorlevel 1 (
+        where py >nul 2>nul
+        if errorlevel 1 (
+            echo [ERROR] Python not found in PATH!
+            echo Install Python 3.11+ from https://www.python.org/downloads/ ^(enable "Add Python to PATH"^).
+            pause
+            exit /b 1
+        )
+        py -3 -m venv "%~dp0.venv"
+    ) else (
+        python -m venv "%~dp0.venv"
+    )
+    if errorlevel 1 (
+        echo [ERROR] Failed to create .venv.
+        pause
+        exit /b 1
+    )
+    "%PY_EXE%" -m pip install --upgrade pip
+    "%PY_EXE%" -m pip install -r "%~dp0requirements.txt"
+    if errorlevel 1 (
+        echo [ERROR] Failed to install packages from requirements.txt.
+        pause
+        exit /b 1
+    )
+    echo [SETUP] Environment ready!
 )
 
 if not exist "%~dp0.env" (
