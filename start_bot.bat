@@ -1,0 +1,49 @@
+@echo off
+setlocal
+chcp 65001 >nul
+cd /d "%~dp0"
+
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+set "PY_EXE=%~dp0.venv\Scripts\python.exe"
+
+title MAX Moderation Bot
+
+if not exist "%PY_EXE%" (
+    echo [ERROR] Virtual environment not found: "%PY_EXE%"
+    echo Create it first:
+    echo   python -m venv .venv
+    echo   .\.venv\Scripts\pip install -r requirements.txt
+    pause
+    exit /b 1
+)
+
+if not exist "%~dp0.env" (
+    echo [ERROR] File .env not found!
+    echo Copy .env.example to .env and set MAX_BOT_TOKEN.
+    pause
+    exit /b 1
+)
+
+for /f %%i in ('powershell -NoProfile -Command "(Get-CimInstance Win32_Process -Filter \"Name like '%%python%%'\" | Where-Object { $_.CommandLine -match 'run_bot\.py' } | Measure-Object).Count"') do set "RUNNING_CNT=%%i"
+if not "%RUNNING_CNT%"=="0" (
+    echo [WARN] Bot process run_bot.py is already running ^(%RUNNING_CNT%^).
+    echo Running two instances simultaneously will cause polling conflicts.
+    set /p "ANS=Continue anyway? (y/N): "
+    if /i not "%ANS%"=="y" exit /b 0
+)
+
+:loop
+echo [%date% %time%] Starting MAX Moderation Bot...
+"%PY_EXE%" -u "%~dp0run_bot.py"
+set "EXIT_CODE=%errorlevel%"
+if "%EXIT_CODE%"=="0" (
+    echo [%date% %time%] Bot stopped cleanly.
+    goto :end
+)
+echo [%date% %time%] Bot exited with code %EXIT_CODE%. Restarting in 5 seconds (Ctrl+C to stop)...
+timeout /t 5 /nobreak >nul
+goto :loop
+
+:end
+pause
