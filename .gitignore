@@ -32,7 +32,8 @@ logs/
 *.db-shm
 *.log*
 
-# IDE & temporary files
+# IDE, agent & temporary files
+GEMINI.md
 .vscode/
 .idea/
 *.bak
