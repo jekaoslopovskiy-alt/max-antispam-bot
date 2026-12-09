@@ -1,0 +1,50 @@
+# Git & ignore files
+.git/
+.gitignore
+.dockerignore
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Test, lint & type-check caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+
+# Runtime data, databases & logs
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.log*
+
+# Tests, docs & local helper scripts
+tests/
+*.md
+start_bot.bat
+
+# IDE & temporary files
+.vscode/
+.idea/
+*.bak
+*.tmp
+*.old
