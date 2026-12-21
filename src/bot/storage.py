@@ -6,6 +6,7 @@ import json
 import sqlite3
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -146,6 +147,31 @@ class FeedbackExample:
     created_at: float
 
 
+@dataclass(slots=True)
+class ChannelNewsPost:
+    """Пост из канала-источника MAX с оценкой релевантности/интереса, городами и статусом пересылки."""
+
+    message_id: str
+    channel_id: int
+    published_at: float
+    raw_text: str
+    clean_text: str
+    simhash: str
+    has_media: bool
+    evaluated: bool
+    is_irkutsk_related: bool
+    is_ad: bool
+    interest_score: float
+    eval_source: str
+    eval_reason: str
+    status: str  # pending | eligible | rejected | forwarded | deleted | failed
+    forwarded_at: float | None
+    forwarded_chat_ids: tuple[int, ...]
+    updated_at: float
+    target_cities: tuple[str, ...] = ()
+    digest_type: str = "none"  # none | fuel | evening_traffic | other_digest
+
+
 _POLICY_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("allow_marketplace_links", "INTEGER NOT NULL DEFAULT 1"),
     ("allow_private_ads", "INTEGER NOT NULL DEFAULT 1"),
@@ -179,6 +205,11 @@ _EXEMPT_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("expires_at", "REAL"),
     ("added_by", "INTEGER"),
     ("created_at", "REAL NOT NULL DEFAULT 0"),
+)
+
+_CHANNEL_NEWS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("target_cities_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("digest_type", "TEXT NOT NULL DEFAULT 'none'"),
 )
 
 
@@ -403,14 +434,58 @@ class ModerationStorage:
                     ON feedback_examples(norm_text, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_feedback_ts
                     ON feedback_examples(created_at, label, rule);
+
+                CREATE TABLE IF NOT EXISTS bot_kv_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS channel_news_posts (
+                    message_id TEXT PRIMARY KEY,
+                    channel_id INTEGER NOT NULL,
+                    published_at REAL NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    clean_text TEXT NOT NULL,
+                    simhash TEXT NOT NULL DEFAULT '0000000000000000',
+                    has_media INTEGER NOT NULL DEFAULT 0,
+                    evaluated INTEGER NOT NULL DEFAULT 0,
+                    is_irkutsk_related INTEGER NOT NULL DEFAULT 0,
+                    is_ad INTEGER NOT NULL DEFAULT 0,
+                    interest_score REAL NOT NULL DEFAULT 0.0,
+                    eval_source TEXT NOT NULL DEFAULT '',
+                    eval_reason TEXT NOT NULL DEFAULT '',
+                    target_cities_json TEXT NOT NULL DEFAULT '[]',
+                    digest_type TEXT NOT NULL DEFAULT 'none',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    forwarded_at REAL,
+                    forwarded_chats_json TEXT NOT NULL DEFAULT '[]',
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_channel_news_status_pub
+                    ON channel_news_posts(channel_id, status, published_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_channel_news_fwd_at
+                    ON channel_news_posts(channel_id, forwarded_at);
+
+                CREATE TABLE IF NOT EXISTS channel_news_deliveries (
+                    message_id TEXT NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    target_chat_id INTEGER NOT NULL,
+                    forwarded_at REAL NOT NULL,
+                    PRIMARY KEY (message_id, target_chat_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_channel_news_deliv_chat_ts
+                    ON channel_news_deliveries(channel_id, target_chat_id, forwarded_at);
                 """
             )
             self._migrate_table("chat_policies", _POLICY_MIGRATIONS)
             self._migrate_table("deleted_incidents", _INCIDENT_MIGRATIONS)
             self._migrate_table("exempt_users", _EXEMPT_MIGRATIONS)
+            self._migrate_table("channel_news_posts", _CHANNEL_NEWS_MIGRATIONS)
+            self._backfill_news_deliveries_and_routing()
 
     def _migrate_table(self, table: str, migrations: tuple[tuple[str, str], ...]) -> None:
-        if table not in {"chat_policies", "deleted_incidents", "exempt_users"}:
+        if table not in {"chat_policies", "deleted_incidents", "exempt_users", "channel_news_posts"}:
             raise ValueError(f"Unsupported migration table: {table}")
         cols = {
             row["name"]
@@ -419,6 +494,54 @@ class ModerationStorage:
         for col_name, col_def in migrations:
             if col_name not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")  # nosec B608
+
+    def _backfill_news_deliveries_and_routing(self) -> None:
+        """Однократно переносит старые доставки новостей в channel_news_deliveries и пересчитывает очередь."""
+        rows = self._conn.execute(
+            """
+            SELECT message_id, channel_id, forwarded_at, forwarded_chats_json
+            FROM channel_news_posts
+            WHERE status = 'forwarded' AND forwarded_at IS NOT NULL
+            """
+        ).fetchall()
+        for r in rows:
+            raw_chats = _json_loads(r["forwarded_chats_json"]) if r["forwarded_chats_json"] else []
+            for cid in raw_chats:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO channel_news_deliveries
+                        (message_id, channel_id, target_chat_id, forwarded_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (str(r["message_id"]), int(r["channel_id"]), int(cid), float(r["forwarded_at"])),
+                )
+
+        migrated = self._conn.execute(
+            "SELECT value FROM bot_kv_settings WHERE key = 'news_city_routing_migrated_v1'"
+        ).fetchone()
+        if migrated is None:
+            now = time.time()
+            # Сбросим старые непересланные оценки, чтобы посты пересчитались с учётом городов и дайджестов
+            self._conn.execute(
+                """
+                UPDATE channel_news_posts
+                SET evaluated = 0,
+                    status = 'pending',
+                    target_cities_json = '[]',
+                    digest_type = 'none',
+                    updated_at = ?
+                WHERE status = 'eligible'
+                   OR (status = 'rejected' AND published_at >= ? AND clean_text != '')
+                """,
+                (now, now - 48 * 3600.0),
+            )
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO bot_kv_settings (key, value, updated_at)
+                VALUES ('news_city_routing_migrated_v1', '1', ?)
+                """,
+                (now,),
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -443,6 +566,14 @@ class ModerationStorage:
             c2 = self._conn.execute("DELETE FROM llm_metrics WHERE created_at < ?", (data_cutoff,)).rowcount
             c3 = self._conn.execute("DELETE FROM moderation_logs WHERE created_at < ?", (data_cutoff,)).rowcount
             c4 = self._conn.execute("DELETE FROM strikes WHERE created_at < ?", (data_cutoff,)).rowcount
+            self._conn.execute(
+                "DELETE FROM channel_news_posts WHERE published_at < ?",
+                (data_cutoff,),
+            )
+            self._conn.execute(
+                "DELETE FROM channel_news_deliveries WHERE forwarded_at < ?",
+                (data_cutoff,),
+            )
             self._conn.execute(
                 "DELETE FROM exempt_users WHERE expires_at IS NOT NULL AND expires_at < ?",
                 (now,),
@@ -1546,3 +1677,494 @@ class ModerationStorage:
             "cas_count": int(cas_row["cnt"]) if cas_row else 0,
             "phash_count": int(phash_row["cnt"]) if phash_row else 0,
         }
+
+    # --- Отбор и пересылка новостей из канала MAX ---
+
+    def get_kv(self, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM bot_kv_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_kv(self, key: str, value: str) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bot_kv_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, now),
+            )
+
+    def is_news_enabled(self) -> bool:
+        raw = self.get_kv("news_enabled")
+        if raw is None:
+            return self._config.news_enabled
+        return raw == "1"
+
+    def set_news_enabled(self, enabled: bool) -> None:
+        self.set_kv("news_enabled", "1" if enabled else "0")
+
+    def get_news_schedule_state(self) -> tuple[float | None, float | None]:
+        last_raw = self.get_kv("news_last_forwarded_at")
+        next_raw = self.get_kv("news_next_forward_at")
+        last_val = float(last_raw) if last_raw is not None else None
+        next_val = float(next_raw) if next_raw is not None else None
+        return last_val, next_val
+
+    def set_news_schedule_state(self, last_forwarded_at: float, next_forward_at: float) -> None:
+        self.set_kv("news_last_forwarded_at", f"{last_forwarded_at:.3f}")
+        self.set_kv("news_next_forward_at", f"{next_forward_at:.3f}")
+
+    def get_news_chat_schedule_state(self, target_chat_id: int) -> tuple[float | None, float | None]:
+        last_raw = self.get_kv(f"news_last_forwarded_at:{target_chat_id}")
+        next_raw = self.get_kv(f"news_next_forward_at:{target_chat_id}")
+        last_val = float(last_raw) if last_raw is not None else None
+        next_val = float(next_raw) if next_raw is not None else None
+        return last_val, next_val
+
+    def set_news_chat_schedule_state(
+        self,
+        target_chat_id: int,
+        last_forwarded_at: float,
+        next_forward_at: float,
+    ) -> None:
+        self.set_kv(f"news_last_forwarded_at:{target_chat_id}", f"{last_forwarded_at:.3f}")
+        self.set_kv(f"news_next_forward_at:{target_chat_id}", f"{next_forward_at:.3f}")
+        self.set_news_schedule_state(last_forwarded_at, next_forward_at)
+
+    @staticmethod
+    def _row_to_channel_news_post(row: sqlite3.Row) -> ChannelNewsPost:
+        raw_chats = _json_loads(row["forwarded_chats_json"]) if row["forwarded_chats_json"] else []
+        raw_cities = _json_loads(row["target_cities_json"]) if row["target_cities_json"] else []
+        return ChannelNewsPost(
+            message_id=str(row["message_id"]),
+            channel_id=int(row["channel_id"]),
+            published_at=float(row["published_at"]),
+            raw_text=str(row["raw_text"]),
+            clean_text=str(row["clean_text"]),
+            simhash=str(row["simhash"]),
+            has_media=bool(row["has_media"]),
+            evaluated=bool(row["evaluated"]),
+            is_irkutsk_related=bool(row["is_irkutsk_related"]),
+            is_ad=bool(row["is_ad"]),
+            interest_score=float(row["interest_score"]),
+            eval_source=str(row["eval_source"]),
+            eval_reason=str(row["eval_reason"]),
+            status=str(row["status"]),
+            forwarded_at=float(row["forwarded_at"]) if row["forwarded_at"] is not None else None,
+            forwarded_chat_ids=tuple(int(cid) for cid in raw_chats),
+            updated_at=float(row["updated_at"]),
+            target_cities=tuple(str(c) for c in raw_cities),
+            digest_type=str(row["digest_type"] or "none"),
+        )
+
+    def get_channel_news_post(self, message_id: str) -> ChannelNewsPost | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM channel_news_posts WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+        return self._row_to_channel_news_post(row) if row is not None else None
+
+    def upsert_channel_news_post(
+        self,
+        *,
+        message_id: str,
+        channel_id: int,
+        published_at: float,
+        raw_text: str,
+        clean_text: str,
+        simhash: str,
+        has_media: bool,
+    ) -> ChannelNewsPost:
+        now = time.time()
+        has_body = bool(clean_text.strip())
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT * FROM channel_news_posts WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+
+            if existing is None:
+                init_eval = 0 if has_body else 1
+                init_status = "pending" if has_body else "rejected"
+                init_reason = "" if has_body else "пустой пост без текста"
+                init_src = "" if has_body else "local"
+                self._conn.execute(
+                    """
+                    INSERT INTO channel_news_posts (
+                        message_id, channel_id, published_at, raw_text, clean_text, simhash,
+                        has_media, evaluated, is_irkutsk_related, is_ad, interest_score,
+                        eval_source, eval_reason, status, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0.0, ?, ?, ?, ?)
+                    """,
+                    (
+                        message_id,
+                        channel_id,
+                        published_at,
+                        raw_text,
+                        clean_text,
+                        simhash,
+                        int(has_media),
+                        init_eval,
+                        init_src,
+                        init_reason,
+                        init_status,
+                        now,
+                    ),
+                )
+            elif str(existing["status"]) not in {"forwarded", "deleted"} and str(existing["clean_text"]) != clean_text:
+                new_eval = 0 if has_body else 1
+                new_status = "pending" if has_body else "rejected"
+                new_reason = "" if has_body else "пустой пост без текста"
+                new_src = "" if has_body else "local"
+                self._conn.execute(
+                    """
+                    UPDATE channel_news_posts
+                    SET raw_text = ?, clean_text = ?, simhash = ?, has_media = ?,
+                        evaluated = ?, is_irkutsk_related = 0, is_ad = 0, interest_score = 0.0,
+                        eval_source = ?, eval_reason = ?, target_cities_json = '[]',
+                        digest_type = 'none', status = ?, updated_at = ?
+                    WHERE message_id = ?
+                    """,
+                    (
+                        raw_text,
+                        clean_text,
+                        simhash,
+                        int(has_media),
+                        new_eval,
+                        new_src,
+                        new_reason,
+                        new_status,
+                        now,
+                        message_id,
+                    ),
+                )
+            row = self._conn.execute(
+                "SELECT * FROM channel_news_posts WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+        return self._row_to_channel_news_post(row)
+
+    def mark_channel_news_deleted(self, message_id: str) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE channel_news_posts
+                SET status = 'deleted', updated_at = ?
+                WHERE message_id = ? AND status != 'forwarded'
+                """,
+                (now, message_id),
+            )
+
+    def save_channel_news_evaluation(
+        self,
+        message_id: str,
+        *,
+        is_irkutsk_related: bool,
+        is_ad: bool,
+        interest_score: float,
+        eval_source: str,
+        eval_reason: str,
+        eligible: bool,
+        target_cities: Sequence[str] = (),
+        digest_type: str = "none",
+    ) -> None:
+        now = time.time()
+        status = "eligible" if eligible else "rejected"
+        cities_json = _json_dumps(list(dict.fromkeys(str(c) for c in target_cities if c)))
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE channel_news_posts
+                SET evaluated = 1,
+                    is_irkutsk_related = ?,
+                    is_ad = ?,
+                    interest_score = ?,
+                    eval_source = ?,
+                    eval_reason = ?,
+                    target_cities_json = ?,
+                    digest_type = ?,
+                    status = CASE WHEN status IN ('forwarded', 'deleted') THEN status ELSE ? END,
+                    updated_at = ?
+                WHERE message_id = ?
+                """,
+                (
+                    int(is_irkutsk_related),
+                    int(is_ad),
+                    float(interest_score),
+                    eval_source,
+                    eval_reason,
+                    cities_json,
+                    digest_type or "none",
+                    status,
+                    now,
+                    message_id,
+                ),
+            )
+
+    def list_unevaluated_news_posts(
+        self,
+        channel_id: int,
+        *,
+        min_published_at: float,
+        limit: int = 20,
+    ) -> list[ChannelNewsPost]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM channel_news_posts
+                WHERE channel_id = ?
+                  AND evaluated = 0
+                  AND status = 'pending'
+                  AND published_at >= ?
+                ORDER BY published_at DESC
+                LIMIT ?
+                """,
+                (channel_id, min_published_at, limit),
+            ).fetchall()
+        return [self._row_to_channel_news_post(r) for r in rows]
+
+    def list_eligible_news_candidates(
+        self,
+        channel_id: int,
+        *,
+        min_published_at: float,
+        max_published_at: float,
+        min_interest_score: float,
+    ) -> list[ChannelNewsPost]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM channel_news_posts
+                WHERE channel_id = ?
+                  AND status = 'eligible'
+                  AND is_irkutsk_related = 1
+                  AND is_ad = 0
+                  AND digest_type != 'other_digest'
+                  AND interest_score >= ?
+                  AND published_at >= ?
+                  AND published_at <= ?
+                ORDER BY interest_score DESC, published_at DESC
+                """,
+                (channel_id, min_interest_score, min_published_at, max_published_at),
+            ).fetchall()
+        return [self._row_to_channel_news_post(r) for r in rows]
+
+    def list_eligible_news_candidates_for_chat(
+        self,
+        channel_id: int,
+        target_chat_id: int,
+        city: str,
+        *,
+        min_published_at: float,
+        max_published_at: float,
+        min_interest_score: float,
+    ) -> list[ChannelNewsPost]:
+        """Возвращает подходящие непересланные в конкретный чат посты, относящиеся к его городу."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT p.* FROM channel_news_posts p
+                WHERE p.channel_id = ?
+                  AND p.status IN ('eligible', 'forwarded')
+                  AND p.is_irkutsk_related = 1
+                  AND p.is_ad = 0
+                  AND p.digest_type != 'other_digest'
+                  AND p.interest_score >= ?
+                  AND p.published_at >= ?
+                  AND p.published_at <= ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM channel_news_deliveries d
+                      WHERE d.message_id = p.message_id
+                        AND d.target_chat_id = ?
+                  )
+                ORDER BY p.interest_score DESC, p.published_at DESC
+                """,
+                (channel_id, min_interest_score, min_published_at, max_published_at, target_chat_id),
+            ).fetchall()
+
+        result: list[ChannelNewsPost] = []
+        for r in rows:
+            post = self._row_to_channel_news_post(r)
+            if post.digest_type == "evening_traffic" and city != "irkutsk":
+                continue
+            if city in post.target_cities:
+                result.append(post)
+        return result
+
+    def list_recent_forwarded_simhashes(self, channel_id: int, *, since_ts: float) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT simhash FROM channel_news_posts
+                WHERE channel_id = ?
+                  AND status = 'forwarded'
+                  AND forwarded_at IS NOT NULL
+                  AND forwarded_at >= ?
+                """,
+                (channel_id, since_ts),
+            ).fetchall()
+        return [str(r["simhash"]) for r in rows]
+
+    def list_recent_forwarded_simhashes_for_chat(
+        self,
+        channel_id: int,
+        target_chat_id: int,
+        *,
+        since_ts: float,
+    ) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT p.simhash
+                FROM channel_news_deliveries d
+                JOIN channel_news_posts p ON p.message_id = d.message_id
+                WHERE d.channel_id = ?
+                  AND d.target_chat_id = ?
+                  AND d.forwarded_at >= ?
+                """,
+                (channel_id, target_chat_id, since_ts),
+            ).fetchall()
+        return [str(r["simhash"]) for r in rows]
+
+    def count_forwarded_since(self, channel_id: int, since_ts: float) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM channel_news_posts
+                WHERE channel_id = ?
+                  AND status = 'forwarded'
+                  AND forwarded_at IS NOT NULL
+                  AND forwarded_at >= ?
+                """,
+                (channel_id, since_ts),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def count_forwarded_since_for_chat(
+        self,
+        channel_id: int,
+        target_chat_id: int,
+        since_ts: float,
+    ) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM channel_news_deliveries
+                WHERE channel_id = ?
+                  AND target_chat_id = ?
+                  AND forwarded_at >= ?
+                """,
+                (channel_id, target_chat_id, since_ts),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def record_news_delivery(
+        self,
+        message_id: str,
+        channel_id: int,
+        target_chat_id: int,
+        forwarded_at: float,
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_news_deliveries
+                    (message_id, channel_id, target_chat_id, forwarded_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (message_id, channel_id, target_chat_id, forwarded_at),
+            )
+            row = self._conn.execute(
+                "SELECT forwarded_chats_json FROM channel_news_posts WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            existing_chats = (
+                [int(c) for c in _json_loads(row["forwarded_chats_json"])]
+                if row is not None and row["forwarded_chats_json"]
+                else []
+            )
+            if target_chat_id not in existing_chats:
+                existing_chats.append(target_chat_id)
+            self._conn.execute(
+                """
+                UPDATE channel_news_posts
+                SET status = 'forwarded',
+                    forwarded_at = ?,
+                    forwarded_chats_json = ?,
+                    updated_at = ?
+                WHERE message_id = ?
+                """,
+                (forwarded_at, _json_dumps(existing_chats), now, message_id),
+            )
+
+    def mark_news_forwarded(
+        self,
+        message_id: str,
+        forwarded_at: float,
+        chat_ids: Sequence[int],
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT channel_id FROM channel_news_posts WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            ch_id = int(row["channel_id"]) if row is not None else 0
+            for cid in chat_ids:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO channel_news_deliveries
+                        (message_id, channel_id, target_chat_id, forwarded_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (message_id, ch_id, int(cid), forwarded_at),
+                )
+            self._conn.execute(
+                """
+                UPDATE channel_news_posts
+                SET status = 'forwarded',
+                    forwarded_at = ?,
+                    forwarded_chats_json = ?,
+                    updated_at = ?
+                WHERE message_id = ?
+                """,
+                (forwarded_at, _json_dumps(list(chat_ids)), now, message_id),
+            )
+
+    def mark_news_failed(self, message_id: str, reason: str) -> None:
+        now = time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE channel_news_posts
+                SET status = 'failed',
+                    eval_reason = ?,
+                    updated_at = ?
+                WHERE message_id = ?
+                """,
+                (reason[:160], now, message_id),
+            )
+
+    def list_recent_news_posts(self, channel_id: int, limit: int = 10) -> list[ChannelNewsPost]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM channel_news_posts
+                WHERE channel_id = ?
+                ORDER BY published_at DESC
+                LIMIT ?
+                """,
+                (channel_id, limit),
+            ).fetchall()
+        return [self._row_to_channel_news_post(r) for r in rows]

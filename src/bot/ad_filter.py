@@ -670,7 +670,6 @@ def check_ad(
     if (
         policy.block_forwards_with_ads
         and snapshot.is_forward
-        and snapshot.forward_from_bot_or_channel
         and (score >= 2 or disallowed_urls)
     ):
         return ModerationDecision(

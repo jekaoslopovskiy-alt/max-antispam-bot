@@ -95,6 +95,48 @@ class LocalOcrRunner:
         self._lock = threading.Lock()
         self._engine: Any = None
         self._init_attempted = False
+        self._fallback_attempted = False
+
+    def _build_engine(self) -> Any:
+        import rapidocr
+
+        rapid_ocr_cls = rapidocr.RapidOCR
+        lang_rec = getattr(rapidocr, "LangRec", None)
+        model_type = getattr(rapidocr, "ModelType", None)
+        ocr_version = getattr(rapidocr, "OCRVersion", None)
+
+        candidates: list[dict[str, Any] | None] = []
+        if (
+            lang_rec is not None
+            and hasattr(lang_rec, "CYRILLIC")
+            and model_type is not None
+            and hasattr(model_type, "MOBILE")
+            and ocr_version is not None
+            and hasattr(ocr_version, "PPOCRV5")
+        ):
+            # PP-OCRv6 small в rapidocr>=3.10 не поддерживает кириллицу — явно выбираем PP-OCRv5.
+            candidates.append(
+                {
+                    "Rec.ocr_version": ocr_version.PPOCRV5,
+                    "Rec.model_type": model_type.MOBILE,
+                    "Rec.lang_type": lang_rec.CYRILLIC,
+                }
+            )
+        if lang_rec is not None and hasattr(lang_rec, "CYRILLIC"):
+            candidates.append({"Rec.lang_type": lang_rec.CYRILLIC})
+        candidates.append(None)
+
+        last_exc: Exception | None = None
+        for params in candidates:
+            try:
+                return rapid_ocr_cls() if params is None else rapid_ocr_cls(params=params)
+            except Exception as exc:
+                last_exc = exc
+                logger.debug("RapidOCR init fallback (%s): %s", params, exc)
+
+        if last_exc is not None:
+            raise last_exc
+        return rapid_ocr_cls()
 
     def _ensure_engine(self) -> Any:
         if self._init_attempted:
@@ -104,17 +146,26 @@ class LocalOcrRunner:
                 return self._engine
             self._init_attempted = True
             try:
-                from rapidocr import LangRec, RapidOCR
-
-                try:
-                    self._engine = RapidOCR(params={"Rec.lang_type": LangRec.CYRILLIC})
-                except Exception as exc:
-                    logger.debug("RapidOCR CYRILLIC init fallback (%s), trying default", exc)
-                    self._engine = RapidOCR()
+                self._engine = self._build_engine()
             except Exception as exc:
                 logger.warning("Локальный OCR недоступен (будет использован только Vision LLM): %s", exc)
                 self._engine = None
         return self._engine
+
+    def _run_with_fallback(self, engine: Any, image_bytes: bytes) -> Any:
+        try:
+            return engine(image_bytes)
+        except ValueError as exc:
+            with self._lock:
+                if self._fallback_attempted:
+                    raise
+                self._fallback_attempted = True
+                logger.warning("RapidOCR config rejected at runtime (%s), switching to default", exc)
+                from rapidocr import RapidOCR
+
+                self._engine = RapidOCR()
+                fallback_engine = self._engine
+            return fallback_engine(image_bytes)
 
     def extract_text(self, image_bytes: bytes) -> str:
         """Извлекает распознанный текст с изображения (или '' при ошибке/отсутствии текста)."""
@@ -124,7 +175,7 @@ class LocalOcrRunner:
         if engine is None:
             return ""
         try:
-            result = engine(image_bytes)
+            result = self._run_with_fallback(engine, image_bytes)
         except Exception as exc:
             logger.debug("Ошибка OCR при распознавании фото: %s", exc)
             return ""

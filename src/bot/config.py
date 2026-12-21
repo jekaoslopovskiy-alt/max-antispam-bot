@@ -44,6 +44,48 @@ def _parse_int_set(value: str | None) -> frozenset[int]:
     return frozenset(result)
 
 
+def _parse_int_tuple(value: str | None) -> tuple[int, ...]:
+    if not value:
+        return ()
+    result: list[int] = []
+    seen: set[int] = set()
+    for part in value.split(","):
+        cleaned = part.strip()
+        if cleaned:
+            cid = int(cleaned)
+            if cid not in seen:
+                seen.add(cid)
+                result.append(cid)
+    return tuple(result)
+
+
+_TOPIC_ALIASES: dict[str, str] = {
+    "irkutsk": "irkutsk",
+    "иркутск": "irkutsk",
+    "angarsk": "angarsk",
+    "ангарск": "angarsk",
+    "shelekhov": "shelekhov",
+    "шелехов": "shelekhov",
+}
+
+
+def _parse_chat_topics(value: str | None) -> dict[int, str]:
+    """Парсит сопоставление NEWS_CHAT_TOPICS вида '-123:irkutsk,-456:angarsk'."""
+    if not value:
+        return {}
+    result: dict[int, str] = {}
+    for entry in value.split(","):
+        cleaned = entry.strip()
+        if not cleaned or ":" not in cleaned:
+            continue
+        cid_raw, topic_raw = cleaned.split(":", 1)
+        cid_str = cid_raw.strip()
+        topic = _TOPIC_ALIASES.get(topic_raw.strip().lower())
+        if cid_str.lstrip("-").isdigit() and topic is not None:
+            result[int(cid_str)] = topic
+    return result
+
+
 @dataclass(slots=True)
 class ChatPolicy:
     """Настройки модерации для конкретного чата (chat_id=0 — общие настройки по умолчанию)."""
@@ -99,6 +141,7 @@ class AppConfig:
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.deepseek.com/v1"
     openai_model: str = "deepseek-chat"
+    llm_reasoning_effort: str = ""
     llm_timeout_seconds: float = 18.0
     llm_cache_ttl_hours: int = 72
     safe_browsing_api_key: str | None = None
@@ -110,6 +153,21 @@ class AppConfig:
     log_level: str = "INFO"
     weekly_report_enabled: bool = True
     weekly_report_interval_hours: int = 168
+
+    # Автоматический отбор и пересылка новостей из канала MAX в чаты
+    news_enabled: bool = True
+    news_source_channel_id: int | None = None
+    news_target_chat_ids: tuple[int, ...] = ()
+    news_chat_topics: dict[int, str] = field(default_factory=dict)
+    news_daily_limit: int = 2
+    news_interval_minutes: int = 180
+    news_interval_jitter_minutes: int = 30
+    news_active_hours_start: int = 9
+    news_active_hours_end: int = 22
+    news_max_age_hours: int = 24
+    news_min_post_age_minutes: int = 3
+    news_min_interest_score: float = 0.65
+    news_poll_seconds: int = 180
 
     default_block_links: bool = True
     default_allow_marketplace_links: bool = True
@@ -214,6 +272,7 @@ class AppConfig:
             os.getenv("OPENAI_BASE_URL", "https://api.deepseek.com/v1").strip().rstrip("/")
         )
         openai_model = os.getenv("OPENAI_MODEL", "deepseek-chat").strip() or "deepseek-chat"
+        llm_reasoning_effort = os.getenv("LLM_REASONING_EFFORT", "").strip()
         safe_browsing_api_key = os.getenv("SAFE_BROWSING_API_KEY", "").strip() or None
 
         return cls(
@@ -223,6 +282,7 @@ class AppConfig:
             openai_api_key=openai_api_key,
             openai_base_url=openai_base_url,
             openai_model=openai_model,
+            llm_reasoning_effort=llm_reasoning_effort,
             llm_timeout_seconds=_parse_float(os.getenv("LLM_TIMEOUT_SECONDS"), 18.0),
             llm_cache_ttl_hours=_parse_int(os.getenv("DEFAULT_LLM_CACHE_TTL_HOURS"), 72),
             safe_browsing_api_key=safe_browsing_api_key,
@@ -234,6 +294,19 @@ class AppConfig:
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
             weekly_report_enabled=_parse_bool(os.getenv("WEEKLY_REPORT_ENABLED"), True),
             weekly_report_interval_hours=_parse_int(os.getenv("WEEKLY_REPORT_INTERVAL_HOURS"), 168),
+            news_enabled=_parse_bool(os.getenv("NEWS_ENABLED"), True),
+            news_source_channel_id=_parse_optional_int(os.getenv("NEWS_SOURCE_CHANNEL_ID")),
+            news_target_chat_ids=_parse_int_tuple(os.getenv("NEWS_TARGET_CHAT_IDS")),
+            news_chat_topics=_parse_chat_topics(os.getenv("NEWS_CHAT_TOPICS")),
+            news_daily_limit=max(0, _parse_int(os.getenv("NEWS_DAILY_LIMIT"), 2)),
+            news_interval_minutes=max(1, _parse_int(os.getenv("NEWS_INTERVAL_MINUTES"), 180)),
+            news_interval_jitter_minutes=max(0, _parse_int(os.getenv("NEWS_INTERVAL_JITTER_MINUTES"), 30)),
+            news_active_hours_start=_parse_int(os.getenv("NEWS_ACTIVE_HOURS_START"), 9),
+            news_active_hours_end=_parse_int(os.getenv("NEWS_ACTIVE_HOURS_END"), 22),
+            news_max_age_hours=max(1, _parse_int(os.getenv("NEWS_MAX_AGE_HOURS"), 24)),
+            news_min_post_age_minutes=max(0, _parse_int(os.getenv("NEWS_MIN_POST_AGE_MINUTES"), 3)),
+            news_min_interest_score=_parse_float(os.getenv("NEWS_MIN_INTEREST_SCORE"), 0.65),
+            news_poll_seconds=max(30, _parse_int(os.getenv("NEWS_POLL_SECONDS"), 180)),
             default_block_links=_parse_bool(os.getenv("DEFAULT_BLOCK_LINKS"), True),
             default_allow_marketplace_links=_parse_bool(
                 os.getenv("DEFAULT_ALLOW_MARKETPLACE_LINKS"), True

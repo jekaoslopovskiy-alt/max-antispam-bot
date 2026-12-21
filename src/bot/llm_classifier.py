@@ -175,6 +175,7 @@ class DeepSeekAdClassifier:
         self._api_key = config.openai_api_key
         self._base_url = config.openai_base_url.rstrip("/")
         self._model = config.openai_model
+        self._reasoning_effort = (config.llm_reasoning_effort or "").strip()
         self._cache_ttl_hours = config.llm_cache_ttl_hours
         self._timeout = aiohttp.ClientTimeout(total=max(3.0, config.llm_timeout_seconds))
         self._storage = storage
@@ -231,6 +232,7 @@ class DeepSeekAdClassifier:
         reply_to_other_user: bool = False,
         recent_chat_context: Sequence[str] = (),
         in_sandbox: bool = False,
+        is_forward: bool = False,
         allow_private_ads: bool,
         feedback_version: int,
     ) -> str | None:
@@ -238,6 +240,7 @@ class DeepSeekAdClassifier:
             return None
         key_obj = {
             "model": self._model,
+            "reasoning_effort": self._reasoning_effort,
             "t": cleaned_text.lower(),
             "e": extra_text.lower(),
             "o": ocr_text.lower(),
@@ -247,6 +250,7 @@ class DeepSeekAdClassifier:
             "ro": reply_to_other_user,
             "ctx": [c.lower() for c in recent_chat_context],
             "sb": in_sandbox,
+            "fwd": is_forward,
             "priv": allow_private_ads,
             "fv": feedback_version,
         }
@@ -320,6 +324,7 @@ class DeepSeekAdClassifier:
             reply_to_other_user=snapshot.reply_to_other_user,
             recent_chat_context=cleaned_ctx,
             in_sandbox=in_sandbox,
+            is_forward=snapshot.is_forward,
             allow_private_ads=policy.allow_private_ads,
             feedback_version=feedback_version,
         )
@@ -396,6 +401,8 @@ class DeepSeekAdClassifier:
                 {"role": "user", "content": content_parts},
             ],
         }
+        if self._reasoning_effort:
+            payload["reasoning_effort"] = self._reasoning_effort
 
         endpoint = f"{self._base_url}/chat/completions"
         headers = {

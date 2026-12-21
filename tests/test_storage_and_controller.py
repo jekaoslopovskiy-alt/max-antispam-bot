@@ -291,11 +291,24 @@ async def test_incident_card_extended_buttons_and_control_panel(tmp_path: Path):
         assert "Пульт управления ботом" in bot.send_message.call_args.kwargs["text"]
         panel_kb = bot.send_message.call_args.kwargs["attachments"][0]
         panel_payloads = [btn.payload for row in panel_kb.payload.buttons for btn in row]
-        assert "ctrl:tog_mod:0" in panel_payloads
-        assert "ctrl:tog_raid:0" in panel_payloads
-        assert "ctrl:cyc_llm:0" in panel_payloads
-        assert "ctrl:cyc_str:0" in panel_payloads
+        assert "ctrl:mod:0" in panel_payloads
         assert "ctrl:chats:0" in panel_payloads
+        # Главное меню: по одной кнопке в ряд, без длинных обрезанных подписей
+        assert all(len(row) == 1 for row in panel_kb.payload.buttons)
+
+        # Переход в раздел «Модерация и правила» открывает переключатели политики
+        cb_mod = _fake_callback(EDITORIAL_ID, editor_id=300, payload="ctrl:mod:0")
+        cb_mod.bot = bot
+        await controller.handle_callback(cb_mod)
+        cb_mod.answer.assert_awaited_once()
+        mod_atts = cb_mod.answer.call_args.kwargs["attachments"]
+        mod_payloads = [btn.payload for row in mod_atts[0].payload.buttons for btn in row]
+        assert "ctrl:tog_mod:0" in mod_payloads
+        assert "ctrl:tog_raid:0" in mod_payloads
+        assert "ctrl:cyc_llm:0" in mod_payloads
+        assert "ctrl:cyc_str:0" in mod_payloads
+        assert "ctrl:panel:0" in mod_payloads
+        assert all(len(row) == 1 for row in mod_atts[0].payload.buttons)
 
         # Клик по ctrl:open:<chat_id> открывает новое сообщение-пульт для конкретного чата
         cb_open = _fake_callback(EDITORIAL_ID, editor_id=300, payload=f"ctrl:open:{chat_id}")
@@ -463,5 +476,119 @@ async def test_marketplace_recommendation_with_reply_and_paid_ad_exemptions(tmp_
         cb_partners.bot = bot
         await controller.handle_callback(cb_partners)
         assert "Разрешённая" in cb_partners.answer.call_args.kwargs["new_text"]
+    finally:
+        storage.close()
+
+
+@pytest.mark.asyncio
+async def test_forwarded_ads_text_links_channel_and_images_are_blocked(tmp_path: Path):
+    """Пересланные рекламные сообщения (текст/ссылки/фото внутри link.message) обязаны удаляться."""
+    png = _make_test_png()
+    phash = compute_phash(png)
+    cfg = _make_config(tmp_path, openai_api_key="test-key")
+    storage = ModerationStorage(cfg.database_path, cfg)
+
+    fake_llm = SimpleNamespace(
+        is_configured=True,
+        classify=AsyncMock(
+            return_value=ModerationDecision(
+                is_violation=True,
+                category="ad",
+                reason="рекламный репост",
+                matched_rule="llm_vision_ad",
+                score=9,
+            )
+        ),
+    )
+    fake_media = SimpleNamespace(
+        analyze=AsyncMock(return_value=ImageAnalysis(phash=phash, qr_texts=(), qr_urls=(), ocr_text=""))
+    )
+    controller = ModerationController(
+        cfg, storage, FloodDetector(), llm_classifier=fake_llm, media_analyzer=fake_media
+    )
+    bot = _fake_bot(admin_ids=(500,), img_bytes=png)
+    chat_id = -76203331680995
+
+    try:
+        # 1. Пересылка рекламы из канала (body.text=None, link.sender=None, текст и ссылка внутри link.message)
+        fwd_channel_ad = _fake_message(chat_id, user_id=701, mid="fwd-ch-1", text="")
+        fwd_channel_ad.body.text = None
+        fwd_channel_ad.link = SimpleNamespace(
+            type=MessageLinkType.FORWARD,
+            sender=None,
+            chat_id=-99999999,
+            message=SimpleNamespace(
+                mid="orig-1",
+                text="Детейлинг центр! Скидка по промокоду AUTO20, подробнее: https://spam-detailing.ru",
+                markup=[],
+                attachments=[],
+            ),
+        )
+        await controller.process_message(bot, fwd_channel_ad, timestamp_ms=2_000_000)
+        bot.delete_message.assert_awaited_with(message_id="fwd-ch-1")
+        inc1 = storage.get_incident(1)
+        assert inc1 is not None
+        assert "spam-detailing.ru" in inc1.text
+
+        # 2. Пересылка коммерческой рекламы от обычного пользователя без ссылок (текст только в link.message)
+        fwd_user_ad = _fake_message(chat_id, user_id=702, mid="fwd-usr-1", text="")
+        fwd_user_ad.body.text = None
+        fwd_user_ad.link = SimpleNamespace(
+            type=MessageLinkType.FORWARD,
+            sender=SimpleNamespace(user_id=888, first_name="Спамер", is_bot=False),
+            chat_id=None,
+            message=SimpleNamespace(
+                mid="orig-2",
+                text="Оказываем услуги автоподбор под ключ! Работаем 24/7, прайс-лист в ЛС.",
+                markup=[],
+                attachments=[],
+            ),
+        )
+        await controller.process_message(bot, fwd_user_ad, timestamp_ms=2_005_000)
+        bot.delete_message.assert_awaited_with(message_id="fwd-usr-1")
+
+        # 3. Пересылка рекламного баннера (фото без текста лежит только в link.message.attachments)
+        img_att = Image(
+            type="image",
+            payload={"photo_id": 555, "token": "tok", "url": "https://i.oneme.ru/fwd_banner.jpg"},
+        )
+        fwd_img_ad = _fake_message(chat_id, user_id=703, mid="fwd-img-1", text="")
+        fwd_img_ad.body.text = None
+        fwd_img_ad.link = SimpleNamespace(
+            type=MessageLinkType.FORWARD,
+            sender=None,
+            chat_id=-88888888,
+            message=SimpleNamespace(
+                mid="orig-3",
+                text=None,
+                markup=[],
+                attachments=[img_att],
+            ),
+        )
+        await controller.process_message(bot, fwd_img_ad, timestamp_ms=2_010_000)
+        bot.delete_message.assert_awaited_with(message_id="fwd-img-1")
+        assert fake_llm.classify.await_count == 1
+        passed_snap = fake_llm.classify.call_args.args[0]
+        assert passed_snap.is_forward is True
+        assert passed_snap.forward_from_bot_or_channel is True
+        assert passed_snap.image_urls == ("https://i.oneme.ru/fwd_banner.jpg",)
+
+        # 4. Пересылка обычного нерекламного сообщения НЕ удаляется
+        fake_llm.classify.return_value = ModerationDecision(is_violation=False)
+        fwd_ok = _fake_message(chat_id, user_id=704, mid="fwd-ok-1", text="Посмотрите, что пишут")
+        fwd_ok.link = SimpleNamespace(
+            type=MessageLinkType.FORWARD,
+            sender=SimpleNamespace(user_id=889, first_name="Друг", is_bot=False),
+            chat_id=chat_id,
+            message=SimpleNamespace(
+                mid="orig-4",
+                text="На плотине ГЭС сегодня сильный гололёд, аккуратнее за рулём!",
+                markup=[],
+                attachments=[],
+            ),
+        )
+        del_before = bot.delete_message.await_count
+        await controller.process_message(bot, fwd_ok, timestamp_ms=2_015_000)
+        assert bot.delete_message.await_count == del_before
     finally:
         storage.close()

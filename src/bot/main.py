@@ -15,6 +15,7 @@ from bot.config import AppConfig
 from bot.flood_filter import FloodDetector
 from bot.handlers import ModerationController, register_handlers
 from bot.llm_classifier import DeepSeekAdClassifier
+from bot.news_forwarder import NewsForwarder
 from bot.storage import ModerationStorage
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,22 @@ async def _maintenance_loop(
             logger.warning("MAINTENANCE_PRUNE_FAILED err=%s", exc)
 
 
+async def _news_forward_loop(
+    bot: Bot,
+    news_forwarder: NewsForwarder,
+    poll_seconds: int,
+) -> None:
+    """Периодически отбирает интересные иркутские новости из канала MAX и пересылает в чаты."""
+    await asyncio.sleep(12)
+    step = max(30, poll_seconds)
+    while True:
+        try:
+            await news_forwarder.run_tick(bot, sync_channel=True)
+        except Exception as exc:
+            logger.warning("NEWS_LOOP_TICK_FAILED err=%s", exc)
+        await asyncio.sleep(step)
+
+
 async def run_bot(config: AppConfig | None = None) -> None:
     cfg = config or AppConfig.from_env()
     configure_logging(cfg.log_file, cfg.log_level, cfg.actions_log_file)
@@ -111,7 +128,14 @@ async def run_bot(config: AppConfig | None = None) -> None:
     storage = ModerationStorage(cfg.database_path, cfg)
     flood_detector = FloodDetector()
     llm_classifier = DeepSeekAdClassifier(cfg, storage=storage)
-    controller = ModerationController(cfg, storage, flood_detector, llm_classifier)
+    news_forwarder = NewsForwarder(cfg, storage)
+    controller = ModerationController(
+        cfg,
+        storage,
+        flood_detector,
+        llm_classifier,
+        news_forwarder=news_forwarder,
+    )
 
     bot = Bot(token=cfg.token)
     if cfg.api_url:
@@ -122,16 +146,20 @@ async def run_bot(config: AppConfig | None = None) -> None:
 
     report_task: asyncio.Task[None] | None = None
     maint_task: asyncio.Task[None] | None = None
+    news_task: asyncio.Task[None] | None = None
     try:
         me = await bot.get_me()
         action_logger.info(
-            "BOT_STARTED name=%r username=@%s id=%s editorial_chat_id=%s llm=%s (%s) log=%s actions_log=%s",
+            "BOT_STARTED name=%r username=@%s id=%s editorial_chat_id=%s llm=%s (%s) "
+            "news_channel=%s news_targets=%s log=%s actions_log=%s",
             me.first_name,
             me.username,
             me.user_id,
             cfg.editorial_chat_id,
             cfg.openai_model if llm_classifier.is_configured else "disabled",
             cfg.default_llm_mode,
+            cfg.news_source_channel_id,
+            list(cfg.news_target_chat_ids),
             cfg.log_file,
             cfg.actions_log_file,
         )
@@ -139,6 +167,7 @@ async def run_bot(config: AppConfig | None = None) -> None:
         try:
             await bot.set_commands(
                 BotCommand(name="panel", description="Кнопочный пульт управления ботом"),
+                BotCommand(name="news", description="Автопересылка иркутских новостей из канала"),
                 BotCommand(name="help", description="Справка по управлению из редакции"),
                 BotCommand(name="chats", description="Список модерируемых чатов"),
                 BotCommand(name="status", description="Настройки и статистика"),
@@ -169,16 +198,21 @@ async def run_bot(config: AppConfig | None = None) -> None:
                 _weekly_report_loop(bot, controller, cfg.weekly_report_interval_hours)
             )
         maint_task = asyncio.create_task(_maintenance_loop(storage, cfg))
+        if news_forwarder.is_configured:
+            news_task = asyncio.create_task(
+                _news_forward_loop(bot, news_forwarder, cfg.news_poll_seconds)
+            )
 
         await bot.delete_webhook()
         await dp.start_polling(bot)
     finally:
         action_logger.info("BOT_STOPPED освобождение ресурсов")
-        for bg_task in (report_task, maint_task):
+        for bg_task in (report_task, maint_task, news_task):
             if bg_task is not None:
                 bg_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await bg_task
+        await news_forwarder.close()
         await controller.url_checker.close()
         await llm_classifier.close()
         storage.close()

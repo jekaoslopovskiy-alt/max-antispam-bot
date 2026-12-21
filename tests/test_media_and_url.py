@@ -1,12 +1,13 @@
 """Тесты медиа-анализатора (pHash, QR-коды) и проверки URL (SSRF, unshortener, Spamhaus DBL)."""
 
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from PIL import Image, ImageDraw
 
-from bot.media_analyzer import compute_phash, decode_qr_codes, hamming_distance_hex
+from bot.media_analyzer import LocalOcrRunner, compute_phash, decode_qr_codes, hamming_distance_hex
 from bot.url_checker import UrlChecker, _is_spamhaus_hit_ip, is_safe_public_host
 
 
@@ -102,3 +103,40 @@ async def test_url_checker_unshorten_and_dnsbl():
     assert results[0].final_domain == "evil-promo.ru"
     assert results[0].is_malicious is True
     assert results[0].threat_source == "spamhaus_dbl"
+
+
+def test_local_ocr_runner_uses_ppocrv5_cyrillic_and_falls_back_on_value_error():
+    fake_engine = MagicMock(return_value=SimpleNamespace(txts=("СКИДКА 20%",), scores=(0.91,)))
+    fake_rapidocr = SimpleNamespace(
+        RapidOCR=MagicMock(return_value=fake_engine),
+        LangRec=SimpleNamespace(CYRILLIC="cyrillic"),
+        ModelType=SimpleNamespace(MOBILE="mobile"),
+        OCRVersion=SimpleNamespace(PPOCRV5="PP-OCRv5"),
+    )
+    with patch.dict("sys.modules", {"rapidocr": fake_rapidocr}):
+        runner = LocalOcrRunner()
+        text = runner.extract_text(b"fake-img")
+
+    assert text == "СКИДКА 20%"
+    fake_rapidocr.RapidOCR.assert_called_once_with(
+        params={
+            "Rec.ocr_version": "PP-OCRv5",
+            "Rec.model_type": "mobile",
+            "Rec.lang_type": "cyrillic",
+        }
+    )
+
+    bad_engine = MagicMock(side_effect=ValueError("Unsupported rec.lang_type"))
+    default_engine = MagicMock(return_value=SimpleNamespace(txts=("FALLBACK",), scores=(0.85,)))
+    fake_rapidocr_fallback = SimpleNamespace(
+        RapidOCR=MagicMock(side_effect=[bad_engine, default_engine]),
+        LangRec=SimpleNamespace(CYRILLIC="cyrillic"),
+        ModelType=SimpleNamespace(MOBILE="mobile"),
+        OCRVersion=SimpleNamespace(PPOCRV5="PP-OCRv5"),
+    )
+    with patch.dict("sys.modules", {"rapidocr": fake_rapidocr_fallback}):
+        runner = LocalOcrRunner()
+        text = runner.extract_text(b"fake-img")
+
+    assert text == "FALLBACK"
+    assert fake_rapidocr_fallback.RapidOCR.call_count == 2
