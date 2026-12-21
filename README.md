@@ -1,47 +1,67 @@
-# MAX Anti-Spam & Moderation Bot
+# MAX Anti-Spam & News Routing Bot
 
-Асинхронный бот-модератор на Python для мессенджера **MAX**, предназначенный для автоматической фильтрации коммерческой рекламы (включая изображения и баннеры без текста), спама и флуда в сетке чатов с централизованным управлением из закрытого чата **Редакция**.
+![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)
+![Asyncio](https://img.shields.io/badge/Asyncio-maxapi-00A67E)
+![SQLite](https://img.shields.io/badge/SQLite-Storage-003B57?logo=sqlite&logoColor=white)
+![ML](https://img.shields.io/badge/ML-TF--IDF%20%2B%20OCR%20%2B%20Vision-FF6F00)
+![Tests](https://img.shields.io/badge/Tests-pytest%20%2B%20hypothesis-0A9EDC?logo=pytest&logoColor=white)
+
+Асинхронный бот-модератор на Python для мессенджера **MAX** с **5-уровневой защитой от спама и рекламы** (включая баннеры без текста и QR-коды), локальным ML/OCR, RAG по истории разметки редакции и автоматической маршрутизацией новостей по городским чатам.
 
 ---
 
-## Ключевые особенности
+## Архитектура защиты
 
-Система построена по принципу **5-уровневого пайплайна защиты**, где быстрые локальные эвристики и ML-фильтры отсекают очевидный спам за миллисекунды, а сложные пограничные кейсы передаются в Vision/LLM с подмешиванием реальной истории разметки (RAG).
+```mermaid
+flowchart LR
+    MSG["Сообщение / медиа / вступление"] --> L1["1. Анти-обход и флуд (Unicode NFKC, Zalgo, лимиты)"]
+    L1 --> L2["2. Поведение и анти-рейд (SimHash, песочница, Local CAS)"]
+    L2 --> L3["3. Медиа (dHash/pHash, QR-код, PP-OCRv5 ONNX)"]
+    L3 --> L4["4. Локальный ML (TF-IDF + LogisticRegression)"]
+    L4 -->|Пограничный кейс| L5["5. RAG + Vision LLM (DeepSeek / OpenAI-compatible)"]
+    L4 -->|Очевидный спам| ACT["Удаление + карточка в Редакцию"]
+    L5 -->|Спам / реклама| ACT
+    ACT --> FB["Обратная связь (4 кнопки) -> дообучение ML и кэш"]
+```
+
+---
+
+## Ключевые возможности
 
 ### 1. Поведенческий анализ и защита от рейдов (`behavior.py`, `storage.py`)
-- **Кросс-чат корреляция:** выявление массовой рассылки одинаковых или похожих текстов (`SimHash` + `rapidfuzz`), номеров телефонов, доменов и изображений (`pHash`) по всей сетке чатов.
-- **Песочница новичков:** ограничения для новых участников на первые *N* часов и сообщений (запрет ссылок, принудительная ML/LLM-проверка).
-- **Анти-рейд:** автоматическое переключение в режим усиленной защиты при резком наплыве вступлений с уведомлением в Редакцию (и ручным управлением `/raid on|off`).
-- **Local CAS:** общий межчатовый чёрный список спамеров с автоматическим исключением при входе или первом сообщении.
+- **Кросс-чат корреляция:** выявление массовой рассылки похожих текстов (`SimHash` + `rapidfuzz`), телефонов, доменов и изображений (`pHash`) по всей сетке чатов.
+- **Песочница новичков и анти-рейд:** автоматическое усиление защиты при резком наплыве вступлений и ручное управление (`/raid on|off`).
+- **Local CAS:** общий межчатовый чёрный список спамеров.
 
 ### 2. Анализ медиа и изображений (`media_analyzer.py`)
-- **Перцептивное хеширование (`dHash` / `pHash`):** мгновенная блокировка копий ранее размеченных рекламных баннеров без повторных обращений к LLM.
-- **QR-декодер (`OpenCV`):** извлечение ссылок из QR-кодов на картинках и проверка доменов по белому списку и базам репутации.
-- **Локальный OCR (`RapidOCR` + `ONNX Runtime`):** распознавание текста на изображениях на CPU в качестве быстрого предварительного фильтра перед Vision LLM.
+- **Перцептивное хеширование (`dHash` / `pHash`):** мгновенная блокировка копий ранее размеченных баннеров без повторных запросов к LLM.
+- **QR-декодер (`OpenCV`):** извлечение ссылок из QR-кодов и проверка доменов.
+- **Кириллический OCR (`RapidOCR` + `PP-OCRv5` на `ONNX Runtime`):** быстрое локальное распознавание текста на CPU перед Vision LLM.
 
-### 3. Локальный ML, RAG и самообучение (`ml_engine.py`, `llm_classifier.py`)
-- **Локальный классификатор (`TF-IDF + LogisticRegression`):** мгновенная оценка текста и дообучение на лету по обратной связи от модераторов в Редакции.
-- **RAG по разметке редакции:** в промпт LLM (`DeepSeek` / OpenAI-compatible API) подставляются наиболее релевантные прецеденты из истории чата.
-- **Нечёткое сравнение (`rapidfuzz`):** отлов вариативных дублей во флуд-контроле и защита от повторных ложных срабатываний.
+### 3. Локальный ML, RAG и экономия токенов (`ml_engine.py`, `llm_classifier.py`)
+- **Самообучаемый локальный классификатор (`TF-IDF + LogisticRegression`):** мгновенная фильтрация и дообучение по кнопкам модераторов.
+- **RAG по прецедентам редакции:** в промпт LLM подмешиваются похожие ранее размеченные примеры.
+- **Кэш вердиктов в SQLite (`llm_cache`)** и поддержка `LLM_REASONING_EFFORT` для отключения лишнего thinking-режима на шлюзах.
 
-### 4. Защита от обходов и репутация ссылок (`ad_filter.py`, `url_checker.py`)
-- **Анти-обход:** нормализация `Unicode NFKC`, очистка от `Zalgo`, обведённых символов, смешанных алфавитов (кириллица/латиница), транслита (`kazino`, `avtopodbor`) и телефонов прописью.
-- **Проверка URL:** безопасное раскрытие сокращателей (`clck.ru`, `vk.cc`, `bit.ly` и др.) с защитой от SSRF, проверка доменов через **Spamhaus DBL** и опциональный **Google Safe Browsing v4**.
+### 4. Защита от обходов и репутация URL (`ad_filter.py`, `url_checker.py`)
+- Нормализация `Unicode NFKC`, очистка `Zalgo`, обведённых символов, смешанных алфавитов и транслита.
+- Безопасное раскрытие сокращателей (`clck.ru`, `vk.cc`, `bit.ly` и др.) с защитой от SSRF, проверкой по **Spamhaus DBL** и опциональным **Google Safe Browsing v4**.
 
-### 5. Кэширование, метрики и панель Редакции (`handlers.py`, `main.py`)
-- **Кэш вердиктов LLM** в SQLite (`llm_cache`) с автоматической инвалидацией при новой разметке.
-- **Метрики качества (`/metrics`) и еженедельные сводки:** Precision, False Positive Rate, срабатывания по правилам, процент попадания в кэш и расход токенов.
-- **Строгий контур управления (`EDITORIAL_CHAT_ID`):** команды в обычных чатах и ЛС игнорируются; каждое удаление отправляется в Редакцию с копией медиа и 4 кнопками обратной связи (`Удалить человека`, `Вернуть сообщение`, `Неправильно определено`, `Правильно определено`).
+### 5. Автоотбор и городская маршрутизация новостей (`news_forwarder.py`)
+- Автоматический отбор региональных новостей из канала MAX и распределение по городским чатам с правилами дайджестов.
+- Централизованное управление из закрытого чата `EDITORIAL_CHAT_ID` с метриками (`/metrics`).
 
 ---
 
 ## Стек технологий
 
-- **Язык и рантайм:** Python 3.14, `asyncio`, `maxapi`
-- **Хранение данных:** SQLite (персистентное состояние, кэш LLM, Local CAS, история разметки)
-- **ML / NLP / Vision:** `scikit-learn` (TF-IDF + LogisticRegression), `RapidOCR`, `ONNX Runtime`, `OpenCV`, `Pillow`, `NumPy`, `rapidfuzz`
-- **LLM:** DeepSeek / OpenAI-compatible API (текст + Vision)
-- **Качество кода и тесты:** `pytest`, `pytest-asyncio`, `hypothesis`, `ruff`, `mypy`
+| Категория | Технологии |
+| --- | --- |
+| **Рантайм** | Python 3.12+, `asyncio`, `maxapi` |
+| **Хранение** | SQLite (состояние, кэш LLM, Local CAS, история разметки) |
+| **ML / OCR / Vision** | `scikit-learn` (TF-IDF + LogReg), `RapidOCR` (`PP-OCRv5`), `ONNX Runtime`, `OpenCV`, `Pillow`, `rapidfuzz` |
+| **LLM** | DeepSeek / OpenAI-compatible API (текст + Vision) |
+| **Качество и CI** | `pytest`, `pytest-asyncio`, `hypothesis`, `ruff`, `mypy`, GitHub Actions |
 
 ---
 
@@ -49,53 +69,48 @@
 
 ```text
 .
-├── run_bot.py                  # Точка входа для запуска бота
-├── start_bot.bat               # Скрипт быстрого запуска на Windows (с автонастройкой .venv)
-├── requirements.txt            # Основные зависимости
-├── requirements-dev.txt        # Зависимости для разработки и тестирования
-├── pyproject.toml              # Конфигурация ruff и mypy
-├── pytest.ini                  # Конфигурация pytest
-├── .env.example                # Шаблон переменных окружения
-├── .gitignore                  # Исключения для Git
-├── .dockerignore               # Исключения для Docker-сборки
+├── .github/workflows/ci.yml    # GitHub Actions: проверка синтаксиса
+├── run_bot.py                  # Точка входа
+├── scripts/
+│   └── windows/                # start_bot.bat, stop_bot.bat и скрытый автозапуск (autostart_hidden.vbs)
 ├── src/bot/
 │   ├── main.py                 # Инициализация и жизненный цикл бота
-│   ├── config.py               # Загрузка и валидация конфигурации из .env
+│   ├── config.py               # Конфигурация и валидация из .env
 │   ├── handlers.py             # Обработчики сообщений, вступлений и кнопок Редакции
+│   ├── news_forwarder.py       # Автоотбор и городская маршрутизация новостей
 │   ├── ad_filter.py            # Анти-обход и эвристический фильтр рекламы
 │   ├── flood_filter.py         # Флуд-контроль, анти-капс и лимиты длины
 │   ├── behavior.py             # Кросс-чат корреляция, песочница, анти-рейд, CAS
-│   ├── media_analyzer.py       # pHash/dHash, QR-декодер, локальный OCR
+│   ├── media_analyzer.py       # pHash/dHash, QR-декодер, PP-OCRv5
 │   ├── ml_engine.py            # Локальный TF-IDF классификатор и RAG-поиск
-│   ├── llm_classifier.py       # Интеграция с DeepSeek / OpenAI-compatible API и кэш
+│   ├── llm_classifier.py       # DeepSeek / OpenAI-compatible API, reasoning_effort и кэш
 │   ├── url_checker.py          # Раскрытие сокращателей, SSRF-защита, DNSBL, Safe Browsing
 │   └── storage.py              # Работа с SQLite
-└── tests/                      # Юнит-, интеграционные и property-based тесты (pytest + hypothesis)
+├── tests/                      # Юнит-, интеграционные и property-based тесты
+├── pyproject.toml              # Конфигурация ruff и mypy
+├── pytest.ini                  # Конфигурация pytest
+├── requirements.txt            # Основные зависимости
+├── requirements-dev.txt        # Зависимости для тестов и линтинга
+└── .env.example                # Шаблон переменных окружения (без секретов)
 ```
 
 ---
 
 ## Быстрый старт
 
-### 1. Клонирование и настройка окружения
-```bash
-git clone <repo-url>
-cd ikr_auto_chat1
-cp .env.example .env
-```
-Заполните в `.env` обязательные параметры:
-- `MAX_BOT_TOKEN` — токен бота MAX (от `@MasterBot`)
-- `EDITORIAL_CHAT_ID` — ID чата редакции для управления и отчётов
-- `OPENAI_API_KEY` — ключ DeepSeek / OpenAI-compatible API
-
-### 2. Установка зависимостей и запуск (Windows / PowerShell)
 ```powershell
+git clone https://github.com/jekaoslopovskiy-alt/max-antispam-bot.git
+cd max-antispam-bot
+cp .env.example .env
+# Заполните MAX_BOT_TOKEN, EDITORIAL_CHAT_ID и OPENAI_API_KEY в .env
+
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 .\.venv\Scripts\python.exe -u run_bot.py
 ```
 
-### 3. Запуск тестов
+### Тесты
 ```powershell
+.\.venv\Scripts\pip install -r requirements-dev.txt
 .\.venv\Scripts\pytest.exe -v
 ```
