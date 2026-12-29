@@ -22,9 +22,9 @@ from bot.paid_ads import (
 )
 from bot.storage import ModerationStorage, PaidAdCampaign
 
-EDITORIAL_ID = -81608972256578
-CHAT_IRK = -76203331680995
-CHAT_ANG = -76169630317283
+EDITORIAL_ID = -100000000001
+CHAT_IRK = -100000000013
+CHAT_ANG = -100000000011
 
 
 def _make_config(tmp_path: Path) -> AppConfig:
@@ -231,5 +231,45 @@ async def test_editorial_paid_ads_wizard_end_to_end(tmp_path: Path):
         assert camp.total_posts == 12
         assert camp.next_publish_at is not None
         assert storage.matches_allowed_ad(CHAT_IRK, "Скидка 20% на замену масла!")
+    finally:
+        storage.close()
+
+
+@pytest.mark.asyncio
+async def test_publish_all_chats_failed_does_not_burn_post(tmp_path: Path):
+    cfg = _make_config(tmp_path)
+    storage = ModerationStorage(cfg.database_path, cfg)
+    manager = PaidAdManager(cfg, storage)
+    bot = _fake_bot()
+    bot.send_message.side_effect = RuntimeError("network down")
+
+    try:
+        camp_id = storage.create_paid_ad_campaign(
+            created_by=300,
+            tariff_code="single",
+            tariff_title="Обычный пост",
+            price_rub=600,
+            text="Реклама сервиса",
+            media_paths=(),
+            target_chat_ids=(CHAT_IRK, CHAT_ANG),
+            total_posts=1,
+            pin_hours=0,
+            pin_count=0,
+        )
+        camp = storage.get_paid_ad_campaign(camp_id)
+        assert camp is not None
+
+        res = await manager.publish_campaign_post(bot, camp, now_ts=1000.0)
+        assert res["sent_chats"] == []
+        assert len(res["failed_chats"]) == 2
+        assert res["post_idx"] == 0
+        assert res["completed"] is False
+        assert res["next_publish_at"] == pytest.approx(2800.0)
+
+        reloaded = storage.get_paid_ad_campaign(camp_id)
+        assert reloaded is not None
+        assert reloaded.posts_sent == 0
+        assert reloaded.status == "active"
+        assert reloaded.next_publish_at == pytest.approx(2800.0)
     finally:
         storage.close()
