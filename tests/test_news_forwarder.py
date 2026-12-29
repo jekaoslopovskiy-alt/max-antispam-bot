@@ -405,17 +405,19 @@ async def test_per_city_routing_max_two_per_day_zero_when_empty_and_digests(tmp_
         # 2. Через 1 час — слишком рано для Иркутска и Ангарска, а для Шелехова всё ещё нет новостей -> 0 пересылок
         assert await fwd.run_tick(bot, sync_channel=False, now_ts=t_10_00 + 3600) == []
 
-        # 3. После наступления слота Иркутска (~13:40): Иркутск получает 2-ю новость (достиг лимита 2/2).
-        # Ангарск и Шелехов не получают ничего (новых ангарских/шелеховских постов нет, а вечерний дайджест только для Иркутска!).
-        _, next_irk = storage.get_news_chat_schedule_state(CHAT_IRKUTSK)
-        assert next_irk is not None
-        t_slot2 = next_irk + 30.0
+        # 3. В 13:40 (между утренним 09-13 и вечерним 16-21 слотами) ничего не пересылается
+        t_13_40 = datetime(2026, 11, 26, 13, 40, 0).timestamp()
+        assert await fwd.run_tick(bot, sync_channel=False, now_ts=t_13_40) == []
+
+        # 4. В 16:30 (вечерний слот 16-21): Иркутск получает 2-ю новость (достиг лимита 2/2).
+        # Ангарск и Шелехов не получают ничего (их посты старше 8 ч или отсутствуют).
+        t_slot2 = datetime(2026, 11, 26, 16, 30, 0).timestamp()
         sent2 = await fwd.run_tick(bot, sync_channel=False, now_ts=t_slot2)
         assert len(sent2) == 1
         assert sent2[0].chat_id == CHAT_IRKUTSK
         assert sent2[0].post.message_id != by_chat1[CHAT_IRKUTSK]
 
-        # 4. В 18:00 того же дня — у Иркутска дневной лимит 2/2 исчерпан (3-я иркутская новость НЕ уходит!)
+        # 5. В 18:00 того же дня — у Иркутска дневной лимит 2/2 исчерпан (3-я иркутская новость НЕ уходит!)
         t_18_00 = datetime(2026, 11, 26, 18, 0, 0).timestamp()
         assert await fwd.run_tick(bot, sync_channel=False, now_ts=t_18_00) == []
 
@@ -437,12 +439,20 @@ async def test_per_city_routing_max_two_per_day_zero_when_empty_and_digests(tmp_
         assert fuel_chats == {CHAT_ANGARSK, CHAT_SHELEKHOV}
         assert all(item.post.message_id == "m-fuel" for item in sent_fuel)
 
-        # 6. Утром следующего дня в 09:30 лимит сбросился -> Иркутск получает m-fuel (он ещё не доставлялся в Иркутск!)
+        # 6. Утром следующего дня в 09:30 лимит сбросился: старый m-fuel (15ч) старше 12ч и НЕ уходит,
+        #    а свежая новость m-fuel-fresh (1ч) успешно уходит в Иркутск
         t_next_morning = datetime(2026, 11, 27, 9, 30, 0).timestamp()
+        assert await fwd.run_tick(bot, sync_channel=False, now_ts=t_next_morning) == []
+        posts_by_mid["m-irk-next"] = _channel_msg(
+            "m-irk-next",
+            "🚧 В Иркутске перекрыли движение на ул. Ленина из-за ремонта дороги.",
+            t_next_morning - 3600,
+        )
+        await fwd.sync_and_evaluate(bot, force=True, now_ts=t_next_morning)
         sent_next = await fwd.run_tick(bot, sync_channel=False, now_ts=t_next_morning)
         assert len(sent_next) == 1
         assert sent_next[0].chat_id == CHAT_IRKUTSK
-        assert sent_next[0].post.message_id == "m-fuel"
+        assert sent_next[0].post.message_id == "m-irk-next"
     finally:
         await fwd.close()
         storage.close()
@@ -555,4 +565,177 @@ async def test_editorial_news_commands_callbacks_and_channel_separation(tmp_path
         assert all(c.chat_id != SOURCE_CHANNEL_ID for c in storage.list_known_chats())
     finally:
         await controller.news_forwarder.close()
+        storage.close()
+
+
+def test_breaking_daytime_traffic_news_not_rejected_as_noon_digest():
+    breaking = (
+        "🚗 Девятибалльные пробки сковали Иркутск в обед\n"
+        "📍 Место: центр Иркутска\n"
+        "Движение парализовано после нескольких ДТП.\n\n"
+        "#Пробки38 #Иркутск"
+    )
+    assert classify_digest_kind(breaking) == DIGEST_NONE
+    ev = evaluate_news_heuristic(strip_channel_footer(breaking), raw_text=breaking)
+    assert ev.digest_type == DIGEST_NONE
+    assert ev.target_cities == (CITY_IRKUTSK,)
+    assert ev.is_eligible(0.65) is True
+
+
+@pytest.mark.asyncio
+async def test_news_freshness_decay_and_fuel_digest_24h_dedup(tmp_path: Path):
+    cfg = AppConfig(
+        token="t",
+        news_enabled=True,
+        news_source_channel_id=SOURCE_CHANNEL_ID,
+        news_target_chat_ids=(CHAT_IRKUTSK,),
+        news_chat_topics={CHAT_IRKUTSK: CITY_IRKUTSK},
+        news_daily_limit=2,
+        news_min_post_age_minutes=1,
+        news_min_interest_score=0.65,
+        database_path=tmp_path / "fresh_fuel.db",
+    )
+    storage = ModerationStorage(cfg.database_path, cfg)
+    fwd = NewsForwarder(cfg, storage, rng=random.Random(1))
+    now_ts = datetime(2026, 11, 26, 10, 0, 0).timestamp()
+
+    try:
+        # 1. Свежий пост (0.78, 10 мин) должен победить старый (0.82, 5 часов: 0.82 - 0.125 = 0.695)
+        storage.upsert_channel_news_post(
+            message_id="old-high",
+            channel_id=SOURCE_CHANNEL_ID,
+            published_at=now_ts - 5 * 3600,
+            raw_text="Старая новость Иркутск",
+            clean_text="Старая новость Иркутск",
+            simhash="1111111111111111",
+            has_media=False,
+        )
+        storage.save_channel_news_evaluation(
+            "old-high",
+            is_irkutsk_related=True,
+            is_ad=False,
+            interest_score=0.82,
+            eval_source="llm",
+            eval_reason="ok",
+            eligible=True,
+            target_cities=(CITY_IRKUTSK,),
+            digest_type=DIGEST_NONE,
+        )
+        storage.upsert_channel_news_post(
+            message_id="fresh-good",
+            channel_id=SOURCE_CHANNEL_ID,
+            published_at=now_ts - 600,
+            raw_text="Свежая новость Иркутск",
+            clean_text="Свежая новость Иркутск",
+            simhash="2222222222222222",
+            has_media=False,
+        )
+        storage.save_channel_news_evaluation(
+            "fresh-good",
+            is_irkutsk_related=True,
+            is_ad=False,
+            interest_score=0.78,
+            eval_source="llm",
+            eval_reason="ok",
+            eligible=True,
+            target_cities=(CITY_IRKUTSK,),
+            digest_type=DIGEST_NONE,
+        )
+        bot = SimpleNamespace(
+            get_messages=AsyncMock(
+                return_value=SimpleNamespace(
+                    messages=[
+                        SimpleNamespace(body=SimpleNamespace(mid="fresh-good")),
+                        SimpleNamespace(body=SimpleNamespace(mid="old-high")),
+                    ]
+                )
+            ),
+            send_message=AsyncMock(return_value=SimpleNamespace()),
+        )
+        sent = await fwd.run_tick(bot, sync_channel=False, now_ts=now_ts)
+        assert len(sent) == 1
+        assert sent[0].post.message_id == "fresh-good"
+
+        # 2. Дедупликация топливного дайджеста: 2-й топливный пост за 24 ч не отправляется
+        storage.upsert_channel_news_post(
+            message_id="fuel-1",
+            channel_id=SOURCE_CHANNEL_ID,
+            published_at=now_ts - 3600,
+            raw_text="Топливо 1",
+            clean_text="Топливо 1",
+            simhash="3333333333333333",
+            has_media=False,
+        )
+        storage.save_channel_news_evaluation(
+            "fuel-1",
+            is_irkutsk_related=True,
+            is_ad=False,
+            interest_score=0.90,
+            eval_source="llm",
+            eval_reason="ok",
+            eligible=True,
+            target_cities=(CITY_IRKUTSK,),
+            digest_type=DIGEST_FUEL,
+        )
+        storage.record_news_delivery("fuel-1", SOURCE_CHANNEL_ID, CHAT_IRKUTSK, now_ts - 16 * 3600)
+
+        storage.upsert_channel_news_post(
+            message_id="fuel-2",
+            channel_id=SOURCE_CHANNEL_ID,
+            published_at=now_ts - 300,
+            raw_text="Топливо 2",
+            clean_text="Топливо 2",
+            simhash="4444444444444444",
+            has_media=False,
+        )
+        storage.save_channel_news_evaluation(
+            "fuel-2",
+            is_irkutsk_related=True,
+            is_ad=False,
+            interest_score=0.95,
+            eval_source="llm",
+            eval_reason="ok",
+            eligible=True,
+            target_cities=(CITY_IRKUTSK,),
+            digest_type=DIGEST_FUEL,
+        )
+        assert storage.has_forwarded_digest_since(
+            SOURCE_CHANNEL_ID, CHAT_IRKUTSK, DIGEST_FUEL, now_ts - 24 * 3600
+        ) is True
+        eve_ts = datetime(2026, 11, 26, 17, 0, 0).timestamp()
+        # Добавим свежую обычную новость для вечера (old-high уже старше вечернего порога 8 ч)
+        storage.upsert_channel_news_post(
+            message_id="eve-regular",
+            channel_id=SOURCE_CHANNEL_ID,
+            published_at=eve_ts - 2 * 3600,
+            raw_text="Вечерняя новость Иркутск",
+            clean_text="Вечерняя новость Иркутск",
+            simhash="5555555555555555",
+            has_media=False,
+        )
+        storage.save_channel_news_evaluation(
+            "eve-regular",
+            is_irkutsk_related=True,
+            is_ad=False,
+            interest_score=0.75,
+            eval_source="llm",
+            eval_reason="ok",
+            eligible=True,
+            target_cities=(CITY_IRKUTSK,),
+            digest_type=DIGEST_NONE,
+        )
+        bot.get_messages = AsyncMock(
+            return_value=SimpleNamespace(
+                messages=[
+                    SimpleNamespace(body=SimpleNamespace(mid="eve-regular")),
+                    SimpleNamespace(body=SimpleNamespace(mid="fuel-2")),
+                ]
+            )
+        )
+        sent_eve = await fwd.run_tick(bot, sync_channel=False, now_ts=eve_ts)
+        # Должен уйти eve-regular (обычная новость), а не второй топливный fuel-2
+        assert len(sent_eve) == 1
+        assert sent_eve[0].post.message_id == "eve-regular"
+    finally:
+        await fwd.close()
         storage.close()

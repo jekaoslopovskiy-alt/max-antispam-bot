@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
+from datetime import datetime
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -191,8 +193,14 @@ _POLICY_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("enable_local_ml", "INTEGER NOT NULL DEFAULT 1"),
     ("ml_block_threshold", "REAL NOT NULL DEFAULT 0.92"),
     ("ml_allow_threshold", "REAL NOT NULL DEFAULT 0.15"),
+    ("ml_escalate_threshold", "REAL NOT NULL DEFAULT 0.65"),
+    ("hard_spam_strikes_to_kick", "INTEGER NOT NULL DEFAULT 3"),
     ("enable_unshorten", "INTEGER NOT NULL DEFAULT 1"),
     ("enable_dnsbl", "INTEGER NOT NULL DEFAULT 1"),
+)
+
+_STRIKES_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("rule", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _INCIDENT_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -211,6 +219,82 @@ _CHANNEL_NEWS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("target_cities_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("digest_type", "TEXT NOT NULL DEFAULT 'none'"),
 )
+
+
+
+
+@dataclass(slots=True)
+class PaidAdCampaign:
+    """Кампания оплаченной рекламы (разовый пост, закреп или месячный пакет)."""
+
+    id: int
+    created_at: float
+    created_by: int | None
+    tariff_code: str
+    tariff_title: str
+    price_rub: int
+    text: str
+    media_paths: tuple[str, ...]
+    target_chat_ids: tuple[int, ...]
+    total_posts: int
+    posts_sent: int
+    pin_hours: int
+    pin_count: int
+    pins_used: int
+    next_publish_at: float | None
+    status: str  # active | completed | cancelled
+    note: str
+
+
+@dataclass(slots=True)
+class PaidAdPin:
+    """Активный или завершённый закреп оплаченной рекламы в конкретном чате."""
+
+    id: int
+    campaign_id: int
+    chat_id: int
+    message_id: str
+    pinned_at: float
+    unpin_at: float
+    unpinned_at: float | None
+    status: str  # pinned | unpinned
+
+
+DEFAULT_GLOBAL_WHITELIST_DOMAINS: tuple[str, ...] = (
+    "2gis.ru",
+    "yandex.ru",
+    "ircity.ru",
+    "irk.ru",
+    "drom.ru",
+    "auto.drom.ru",
+    "youtube.com",
+    "youtu.be",
+    "rutube.ru",
+    "vkvideo.ru",
+    "consultant.ru",
+    "base.garant.ru",
+    "gosuslugi.ru",
+    "gibdd.ru",
+    "mvd.ru",
+    "interfax.ru",
+    "tass.ru",
+    "ria.ru",
+    "docs.cntd.ru",
+)
+
+AUTO_LEARN_SAFE_RULES: frozenset[str] = frozenset(
+    {
+        "llm_vision_ad",
+        "image_phash_block",
+        "forward_ad",
+        "ad_heuristic",
+        "cas_banlist",
+        "cross_chat_spam",
+        "competitor_channel",
+    }
+)
+
+_DOMAIN_RE = re.compile(r"^[a-z0-9а-яё](?:[a-z0-9а-яё.-]*[a-z0-9а-яё])?\.[a-zа-яё]{2,}$")
 
 
 class ModerationStorage:
@@ -272,6 +356,8 @@ class ModerationStorage:
                     enable_local_ml INTEGER NOT NULL DEFAULT 1,
                     ml_block_threshold REAL NOT NULL DEFAULT 0.92,
                     ml_allow_threshold REAL NOT NULL DEFAULT 0.15,
+                    ml_escalate_threshold REAL NOT NULL DEFAULT 0.65,
+                    hard_spam_strikes_to_kick INTEGER NOT NULL DEFAULT 3,
                     enable_unshorten INTEGER NOT NULL DEFAULT 1,
                     enable_dnsbl INTEGER NOT NULL DEFAULT 1
                 );
@@ -372,7 +458,8 @@ class ModerationStorage:
                     chat_id INTEGER NOT NULL,
                     user_id INTEGER NOT NULL,
                     created_at REAL NOT NULL,
-                    reason TEXT NOT NULL
+                    reason TEXT NOT NULL,
+                    rule TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_strikes_chat_user_ts
                     ON strikes(chat_id, user_id, created_at);
@@ -476,16 +563,65 @@ class ModerationStorage:
                 );
                 CREATE INDEX IF NOT EXISTS idx_channel_news_deliv_chat_ts
                     ON channel_news_deliveries(channel_id, target_chat_id, forwarded_at);
+
+                CREATE TABLE IF NOT EXISTS news_engagement (
+                    delivery_rowid INTEGER NOT NULL,
+                    target_chat_id INTEGER NOT NULL,
+                    message_id TEXT NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_news_eng_chat_ts
+                    ON news_engagement(target_chat_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_news_eng_msg_chat
+                    ON news_engagement(message_id, target_chat_id);
+
+                CREATE TABLE IF NOT EXISTS paid_ad_campaigns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at REAL NOT NULL,
+                    created_by INTEGER,
+                    tariff_code TEXT NOT NULL,
+                    tariff_title TEXT NOT NULL,
+                    price_rub INTEGER NOT NULL,
+                    text TEXT NOT NULL DEFAULT '',
+                    media_paths_json TEXT NOT NULL DEFAULT '[]',
+                    target_chat_ids_json TEXT NOT NULL DEFAULT '[]',
+                    total_posts INTEGER NOT NULL DEFAULT 1,
+                    posts_sent INTEGER NOT NULL DEFAULT 0,
+                    pin_hours INTEGER NOT NULL DEFAULT 0,
+                    pin_count INTEGER NOT NULL DEFAULT 0,
+                    pins_used INTEGER NOT NULL DEFAULT 0,
+                    next_publish_at REAL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    note TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_paid_ads_status_next
+                    ON paid_ad_campaigns(status, next_publish_at);
+
+                CREATE TABLE IF NOT EXISTS paid_ad_pins (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    campaign_id INTEGER NOT NULL,
+                    chat_id INTEGER NOT NULL,
+                    message_id TEXT NOT NULL,
+                    pinned_at REAL NOT NULL,
+                    unpin_at REAL NOT NULL,
+                    unpinned_at REAL,
+                    status TEXT NOT NULL DEFAULT 'pinned'
+                );
+                CREATE INDEX IF NOT EXISTS idx_paid_pins_status_unpin
+                    ON paid_ad_pins(status, unpin_at);
                 """
             )
             self._migrate_table("chat_policies", _POLICY_MIGRATIONS)
+            self._migrate_table("strikes", _STRIKES_MIGRATIONS)
             self._migrate_table("deleted_incidents", _INCIDENT_MIGRATIONS)
             self._migrate_table("exempt_users", _EXEMPT_MIGRATIONS)
             self._migrate_table("channel_news_posts", _CHANNEL_NEWS_MIGRATIONS)
             self._backfill_news_deliveries_and_routing()
+            self._seed_default_global_whitelist()
 
     def _migrate_table(self, table: str, migrations: tuple[tuple[str, str], ...]) -> None:
-        if table not in {"chat_policies", "deleted_incidents", "exempt_users", "channel_news_posts"}:
+        if table not in {"chat_policies", "strikes", "deleted_incidents", "exempt_users", "channel_news_posts"}:
             raise ValueError(f"Unsupported migration table: {table}")
         cols = {
             row["name"]
@@ -542,6 +678,154 @@ class ModerationStorage:
                 """,
                 (now,),
             )
+
+
+    def _seed_default_global_whitelist(self) -> None:
+        key = "global_whitelist_seeded_v1"
+        row = self._conn.execute(
+            "SELECT value FROM bot_kv_settings WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is not None:
+            return
+        for dom in DEFAULT_GLOBAL_WHITELIST_DOMAINS:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO whitelist_domains (chat_id, domain) VALUES (0, ?)",
+                (dom,),
+            )
+        self._conn.execute(
+            """
+            INSERT INTO bot_kv_settings (key, value, updated_at)
+            VALUES (?, '1', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (key, time.time()),
+        )
+
+    def backup_database(
+        self,
+        backup_dir: Path | None = None,
+        *,
+        keep_last: int = 7,
+    ) -> Path | None:
+        """Создаёт консистентный бэкап SQLite с очисткой WAL и хранит последние keep_last копий."""
+        if str(self._db_path) == ":memory:":
+            return None
+        target_dir = backup_dir or (self._db_path.parent / "backups")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest = target_dir / f"moderation_{stamp}.db"
+        with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            dst_conn = sqlite3.connect(str(dest))
+            try:
+                self._conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+        backups = sorted(
+            target_dir.glob("moderation_*.db"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old_file in backups[max(1, keep_last) :]:
+            try:
+                old_file.unlink()
+            except OSError:
+                continue
+        return dest
+
+    def auto_confirm_pending_incidents(
+        self,
+        *,
+        min_age_hours: float = 48.0,
+        safe_rules: frozenset[str] = AUTO_LEARN_SAFE_RULES,
+        limit: int = 100,
+    ) -> int:
+        """Автоматически подтверждает старые pending-инциденты по высокоточным правилам для дообучения ML."""
+        if not safe_rules or limit <= 0:
+            return 0
+        cutoff = time.time() - max(1.0, min_age_hours) * 3600.0
+        rules_list = sorted(safe_rules)
+        placeholders = ",".join("?" for _ in rules_list)
+        confirmed = 0
+        now = time.time()
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM deleted_incidents
+                WHERE status = 'pending'
+                  AND created_at <= ?
+                  AND matched_rule IN ({placeholders})
+                ORDER BY id ASC
+                LIMIT ?
+                """,  # nosec B608
+                (cutoff, *rules_list, int(limit)),
+            ).fetchall()
+            for r in rows:
+                inc_id = int(r["id"])
+                cur = self._conn.execute(
+                    """
+                    UPDATE deleted_incidents
+                    SET status = 'auto_confirmed', reviewed_by = 0
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (inc_id,),
+                )
+                if cur.rowcount == 0:
+                    continue
+                confirmed += 1
+                combined_text = " ".join(
+                    p
+                    for p in (
+                        str(r["text"] or "").strip(),
+                        str(r["attachment_texts"] or "").strip(),
+                        str(r["ocr_text"] or "").strip(),
+                    )
+                    if p
+                ).strip()
+                norm_text = " ".join(str(r["text"] or "").lower().split())
+                if combined_text:
+                    phashes_raw = str(r["image_phashes_json"] or "[]")
+                    has_image = bool(
+                        str(r["media_paths_json"] or "[]") not in {"", "[]"}
+                        or phashes_raw not in {"", "[]"}
+                    )
+                    self._conn.execute(
+                        """
+                        INSERT INTO feedback_examples (
+                            incident_id, chat_id, label, text, norm_text, has_image,
+                            rule, reason, reviewer_id, created_at
+                        ) VALUES (?, ?, 'block', ?, ?, ?, ?, ?, 0, ?)
+                        ON CONFLICT(incident_id) DO NOTHING
+                        """,
+                        (
+                            inc_id,
+                            int(r["chat_id"]),
+                            combined_text,
+                            norm_text,
+                            int(has_image),
+                            str(r["matched_rule"]),
+                            str(r["reason"]),
+                            now,
+                        ),
+                    )
+                try:
+                    phashes = _json_loads(str(r["image_phashes_json"] or "[]"))
+                except Exception:
+                    phashes = []
+                if isinstance(phashes, list):
+                    for ph in phashes:
+                        clean_ph = str(ph).strip().lower()
+                        if len(clean_ph) == 16:
+                            self._conn.execute(
+                                """
+                                INSERT INTO image_hashes (incident_id, phash, label, created_at)
+                                VALUES (?, ?, 'block', ?)
+                                ON CONFLICT(incident_id, phash) DO NOTHING
+                                """,
+                                (inc_id, clean_ph, now),
+                            )
+        return confirmed
 
     def close(self) -> None:
         with self._lock:
@@ -659,6 +943,7 @@ class ModerationStorage:
             max_caps_ratio=row["max_caps_ratio"],
             max_message_length=row["max_message_length"],
             strikes_to_kick=row["strikes_to_kick"],
+            hard_spam_strikes_to_kick=int(row["hard_spam_strikes_to_kick"]),
             block_on_kick=bool(row["block_on_kick"]),
             strike_ttl_hours=row["strike_ttl_hours"],
             warn_in_chat=bool(row["warn_in_chat"]),
@@ -677,6 +962,7 @@ class ModerationStorage:
             enable_local_ml=bool(row["enable_local_ml"]),
             ml_block_threshold=float(row["ml_block_threshold"]),
             ml_allow_threshold=float(row["ml_allow_threshold"]),
+            ml_escalate_threshold=float(row["ml_escalate_threshold"]),
             enable_unshorten=bool(row["enable_unshorten"]),
             enable_dnsbl=bool(row["enable_dnsbl"]),
         )
@@ -704,13 +990,13 @@ class ModerationStorage:
                     ad_strictness, llm_mode, llm_confidence,
                     flood_max_messages, flood_window_seconds, duplicate_limit,
                     duplicate_window_seconds, fuzzy_dup_ratio, max_caps_ratio, max_message_length,
-                    strikes_to_kick, block_on_kick, strike_ttl_hours,
+                    strikes_to_kick, hard_spam_strikes_to_kick, block_on_kick, strike_ttl_hours,
                     warn_in_chat, warn_autodelete_seconds, exempt_admins,
                     cross_chat_threshold, cross_chat_window_seconds, sandbox_hours, sandbox_messages,
                     raid_join_threshold, raid_window_seconds, raid_duration_seconds, cas_auto_kick,
                     enable_ocr, phash_distance, enable_local_ml, ml_block_threshold, ml_allow_threshold,
-                    enable_unshorten, enable_dnsbl
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ml_escalate_threshold, enable_unshorten, enable_dnsbl
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     enabled = excluded.enabled,
                     block_links = excluded.block_links,
@@ -728,6 +1014,7 @@ class ModerationStorage:
                     max_caps_ratio = excluded.max_caps_ratio,
                     max_message_length = excluded.max_message_length,
                     strikes_to_kick = excluded.strikes_to_kick,
+                    hard_spam_strikes_to_kick = excluded.hard_spam_strikes_to_kick,
                     block_on_kick = excluded.block_on_kick,
                     strike_ttl_hours = excluded.strike_ttl_hours,
                     warn_in_chat = excluded.warn_in_chat,
@@ -746,6 +1033,7 @@ class ModerationStorage:
                     enable_local_ml = excluded.enable_local_ml,
                     ml_block_threshold = excluded.ml_block_threshold,
                     ml_allow_threshold = excluded.ml_allow_threshold,
+                    ml_escalate_threshold = excluded.ml_escalate_threshold,
                     enable_unshorten = excluded.enable_unshorten,
                     enable_dnsbl = excluded.enable_dnsbl
                 """,
@@ -767,6 +1055,7 @@ class ModerationStorage:
                     policy.max_caps_ratio,
                     policy.max_message_length,
                     policy.strikes_to_kick,
+                    policy.hard_spam_strikes_to_kick,
                     int(policy.block_on_kick),
                     policy.strike_ttl_hours,
                     int(policy.warn_in_chat),
@@ -785,6 +1074,7 @@ class ModerationStorage:
                     int(policy.enable_local_ml),
                     policy.ml_block_threshold,
                     policy.ml_allow_threshold,
+                    policy.ml_escalate_threshold,
                     int(policy.enable_unshorten),
                     int(policy.enable_dnsbl),
                 ),
@@ -838,7 +1128,14 @@ class ModerationStorage:
         cleaned = domain.strip().lower().lstrip(".")
         if cleaned.startswith("www."):
             cleaned = cleaned[4:]
-        if not cleaned:
+        if (
+            not cleaned
+            or len(cleaned) > 253
+            or ".." in cleaned
+            or "." not in cleaned
+            or any(ch.isspace() for ch in cleaned)
+            or not _DOMAIN_RE.match(cleaned)
+        ):
             return False
         with self._lock, self._conn:
             cur = self._conn.execute(
@@ -1245,7 +1542,14 @@ class ModerationStorage:
 
     # --- Страйки и логи ---
 
-    def record_strike(self, chat_id: int, user_id: int, reason: str, ttl_hours: int) -> int:
+    def record_strike(
+        self,
+        chat_id: int,
+        user_id: int,
+        reason: str,
+        ttl_hours: int,
+        rule: str = "",
+    ) -> int:
         now = time.time()
         cutoff = now - max(1, ttl_hours) * 3600
         with self._lock, self._conn:
@@ -1254,14 +1558,34 @@ class ModerationStorage:
                 (chat_id, user_id, cutoff),
             )
             self._conn.execute(
-                "INSERT INTO strikes (chat_id, user_id, created_at, reason) VALUES (?, ?, ?, ?)",
-                (chat_id, user_id, now, reason),
+                "INSERT INTO strikes (chat_id, user_id, created_at, reason, rule) VALUES (?, ?, ?, ?, ?)",
+                (chat_id, user_id, now, reason, rule),
             )
             row = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM strikes WHERE chat_id = ? AND user_id = ? AND created_at >= ?",
                 (chat_id, user_id, cutoff),
             ).fetchone()
         return int(row["cnt"]) if row else 1
+
+    def count_strikes_by_rules(
+        self,
+        chat_id: int,
+        user_id: int,
+        rules: set[str] | frozenset[str],
+        ttl_hours: int,
+    ) -> int:
+        if not rules:
+            return 0
+        cutoff = time.time() - max(1, ttl_hours) * 3600
+        placeholders = ",".join("?" for _ in rules)
+        params: list[Any] = [chat_id, user_id, cutoff, *sorted(rules)]
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM strikes "
+                f"WHERE chat_id = ? AND user_id = ? AND created_at >= ? AND rule IN ({placeholders})",  # nosec B608
+                params,
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
 
     def remove_latest_strike(self, chat_id: int, user_id: int) -> None:
         with self._lock, self._conn:
@@ -1594,6 +1918,7 @@ class ModerationStorage:
                 SELECT label, rule, COUNT(*) AS cnt
                 FROM feedback_examples
                 WHERE created_at >= ?
+                  AND (reviewer_id IS NULL OR reviewer_id != 0)
                 GROUP BY label, rule
                 """,
                 (cutoff,),
@@ -1676,6 +2001,7 @@ class ModerationStorage:
             "vision_calls": int(llm_row["vision_calls"] or 0) if llm_row else 0,
             "cas_count": int(cas_row["cnt"]) if cas_row else 0,
             "phash_count": int(phash_row["cnt"]) if phash_row else 0,
+            "news_engagement": self.get_news_engagement_report(days=days),
         }
 
     # --- Отбор и пересылка новостей из канала MAX ---
@@ -2068,6 +2394,142 @@ class ModerationStorage:
             ).fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    def count_forwarded_between_for_chat(
+        self,
+        channel_id: int,
+        target_chat_id: int,
+        start_ts: float,
+        end_ts: float,
+    ) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM channel_news_deliveries
+                WHERE channel_id = ?
+                  AND target_chat_id = ?
+                  AND forwarded_at >= ?
+                  AND forwarded_at < ?
+                """,
+                (channel_id, target_chat_id, start_ts, end_ts),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def has_forwarded_digest_since(
+        self,
+        channel_id: int,
+        target_chat_id: int,
+        digest_type: str,
+        since_ts: float,
+    ) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM channel_news_deliveries d
+                JOIN channel_news_posts p ON p.message_id = d.message_id
+                WHERE d.channel_id = ?
+                  AND d.target_chat_id = ?
+                  AND p.digest_type = ?
+                  AND d.forwarded_at >= ?
+                LIMIT 1
+                """,
+                (channel_id, target_chat_id, digest_type, since_ts),
+            ).fetchone()
+        return row is not None
+
+    def record_news_engagement_hit(
+        self,
+        target_chat_id: int,
+        user_id: int,
+        msg_ts: float,
+        window_seconds: int = 3600,
+    ) -> int:
+        min_fwd = msg_ts - max(60, window_seconds)
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                """
+                SELECT rowid, message_id FROM channel_news_deliveries
+                WHERE target_chat_id = ?
+                  AND forwarded_at <= ?
+                  AND forwarded_at >= ?
+                """,
+                (target_chat_id, msg_ts, min_fwd),
+            ).fetchall()
+            if not rows:
+                return 0
+            for r in rows:
+                self._conn.execute(
+                    """
+                    INSERT INTO news_engagement
+                        (delivery_rowid, target_chat_id, message_id, user_id, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (int(r["rowid"]), target_chat_id, str(r["message_id"]), user_id, msg_ts),
+                )
+        return len(rows)
+
+    def get_news_engagement_report(self, days: int = 7) -> dict[str, Any]:
+        cutoff = time.time() - max(1, days) * 86400
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    d.rowid AS delivery_rowid,
+                    d.target_chat_id,
+                    d.message_id,
+                    d.forwarded_at,
+                    p.clean_text,
+                    p.digest_type,
+                    p.interest_score,
+                    COUNT(e.user_id) AS replies,
+                    COUNT(DISTINCT e.user_id) AS unique_users
+                FROM channel_news_deliveries d
+                LEFT JOIN channel_news_posts p ON p.message_id = d.message_id
+                LEFT JOIN news_engagement e
+                    ON e.message_id = d.message_id AND e.target_chat_id = d.target_chat_id
+                WHERE d.forwarded_at >= ?
+                GROUP BY d.rowid
+                ORDER BY unique_users DESC, replies DESC, d.forwarded_at DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+
+        total_deliveries = len(rows)
+        silent_count = 0
+        by_chat: dict[int, dict[str, int]] = {}
+        top_posts: list[dict[str, Any]] = []
+        for r in rows:
+            cid = int(r["target_chat_id"])
+            replies = int(r["replies"] or 0)
+            unique_users = int(r["unique_users"] or 0)
+            if replies == 0:
+                silent_count += 1
+            stat = by_chat.setdefault(cid, {"deliveries": 0, "replies": 0, "silent": 0})
+            stat["deliveries"] += 1
+            stat["replies"] += replies
+            if replies == 0:
+                stat["silent"] += 1
+            if len(top_posts) < 5:
+                snippet = " ".join(str(r["clean_text"] or "").split())
+                if len(snippet) > 70:
+                    snippet = snippet[:70] + "…"
+                top_posts.append(
+                    {
+                        "target_chat_id": cid,
+                        "message_id": str(r["message_id"]),
+                        "text_snippet": snippet,
+                        "digest_type": str(r["digest_type"] or "none"),
+                        "interest_score": float(r["interest_score"] or 0.0),
+                        "replies": replies,
+                        "unique_users": unique_users,
+                    }
+                )
+        return {
+            "total_deliveries": total_deliveries,
+            "silent_count": silent_count,
+            "top_posts": top_posts,
+            "by_chat": by_chat,
+        }
+
     def record_news_delivery(
         self,
         message_id: str,
@@ -2168,3 +2630,239 @@ class ModerationStorage:
                 (channel_id, limit),
             ).fetchall()
         return [self._row_to_channel_news_post(r) for r in rows]
+
+    # --- Оплаченная реклама (размещение, расписание, закрепы и выручка) ---
+
+    @staticmethod
+    def _row_to_paid_ad_campaign(row: sqlite3.Row) -> PaidAdCampaign:
+        try:
+            raw_media = _json_loads(str(row["media_paths_json"] or "[]"))
+            media_paths = tuple(str(x) for x in raw_media if x) if isinstance(raw_media, list) else ()
+        except Exception:
+            media_paths = ()
+        try:
+            raw_chats = _json_loads(str(row["target_chat_ids_json"] or "[]"))
+            target_chat_ids = tuple(int(x) for x in raw_chats) if isinstance(raw_chats, list) else ()
+        except Exception:
+            target_chat_ids = ()
+        next_pub = row["next_publish_at"]
+        return PaidAdCampaign(
+            id=int(row["id"]),
+            created_at=float(row["created_at"]),
+            created_by=int(row["created_by"]) if row["created_by"] is not None else None,
+            tariff_code=str(row["tariff_code"]),
+            tariff_title=str(row["tariff_title"]),
+            price_rub=int(row["price_rub"]),
+            text=str(row["text"] or ""),
+            media_paths=media_paths,
+            target_chat_ids=target_chat_ids,
+            total_posts=int(row["total_posts"]),
+            posts_sent=int(row["posts_sent"]),
+            pin_hours=int(row["pin_hours"]),
+            pin_count=int(row["pin_count"]),
+            pins_used=int(row["pins_used"]),
+            next_publish_at=float(next_pub) if next_pub is not None else None,
+            status=str(row["status"]),
+            note=str(row["note"] or ""),
+        )
+
+    @staticmethod
+    def _row_to_paid_ad_pin(row: sqlite3.Row) -> PaidAdPin:
+        unp = row["unpinned_at"]
+        return PaidAdPin(
+            id=int(row["id"]),
+            campaign_id=int(row["campaign_id"]),
+            chat_id=int(row["chat_id"]),
+            message_id=str(row["message_id"]),
+            pinned_at=float(row["pinned_at"]),
+            unpin_at=float(row["unpin_at"]),
+            unpinned_at=float(unp) if unp is not None else None,
+            status=str(row["status"]),
+        )
+
+    def create_paid_ad_campaign(
+        self,
+        *,
+        created_by: int | None,
+        tariff_code: str,
+        tariff_title: str,
+        price_rub: int,
+        text: str,
+        media_paths: tuple[str, ...] | list[str],
+        target_chat_ids: tuple[int, ...] | list[int],
+        total_posts: int,
+        pin_hours: int,
+        pin_count: int,
+        next_publish_at: float | None = None,
+        note: str = "",
+        created_at: float | None = None,
+    ) -> int:
+        ts = created_at if created_at is not None else time.time()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO paid_ad_campaigns (
+                    created_at, created_by, tariff_code, tariff_title, price_rub,
+                    text, media_paths_json, target_chat_ids_json,
+                    total_posts, posts_sent, pin_hours, pin_count, pins_used,
+                    next_publish_at, status, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, 'active', ?)
+                """,
+                (
+                    ts,
+                    created_by,
+                    tariff_code,
+                    tariff_title,
+                    int(price_rub),
+                    text,
+                    _json_dumps(list(media_paths)),
+                    _json_dumps([int(c) for c in target_chat_ids]),
+                    max(1, int(total_posts)),
+                    max(0, int(pin_hours)),
+                    max(0, int(pin_count)),
+                    next_publish_at,
+                    note.strip()[:200],
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_paid_ad_campaign(self, campaign_id: int) -> PaidAdCampaign | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM paid_ad_campaigns WHERE id = ?",
+                (campaign_id,),
+            ).fetchone()
+        return self._row_to_paid_ad_campaign(row) if row is not None else None
+
+    def list_due_paid_ad_campaigns(self, now_ts: float) -> list[PaidAdCampaign]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM paid_ad_campaigns
+                WHERE status = 'active'
+                  AND next_publish_at IS NOT NULL
+                  AND next_publish_at <= ?
+                ORDER BY next_publish_at ASC, id ASC
+                """,
+                (now_ts,),
+            ).fetchall()
+        return [self._row_to_paid_ad_campaign(r) for r in rows]
+
+    def mark_paid_ad_post_sent(
+        self,
+        campaign_id: int,
+        *,
+        posts_sent: int,
+        pins_used: int,
+        next_publish_at: float | None,
+        completed: bool,
+    ) -> None:
+        new_status = "completed" if completed else "active"
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE paid_ad_campaigns
+                SET posts_sent = ?,
+                    pins_used = ?,
+                    next_publish_at = ?,
+                    status = ?
+                WHERE id = ?
+                """,
+                (int(posts_sent), int(pins_used), None if completed else next_publish_at, new_status, campaign_id),
+            )
+
+    def cancel_paid_ad_campaign(self, campaign_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE paid_ad_campaigns
+                SET status = 'cancelled', next_publish_at = NULL
+                WHERE id = ? AND status = 'active'
+                """,
+                (campaign_id,),
+            )
+            return cur.rowcount > 0
+
+    def create_paid_ad_pin(
+        self,
+        campaign_id: int,
+        chat_id: int,
+        message_id: str,
+        pinned_at: float,
+        unpin_at: float,
+    ) -> int:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO paid_ad_pins (
+                    campaign_id, chat_id, message_id, pinned_at, unpin_at, status
+                ) VALUES (?, ?, ?, ?, ?, 'pinned')
+                """,
+                (int(campaign_id), int(chat_id), str(message_id), float(pinned_at), float(unpin_at)),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_due_paid_ad_pins(self, now_ts: float) -> list[PaidAdPin]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM paid_ad_pins
+                WHERE status = 'pinned' AND unpin_at <= ?
+                ORDER BY unpin_at ASC, id ASC
+                """,
+                (now_ts,),
+            ).fetchall()
+        return [self._row_to_paid_ad_pin(r) for r in rows]
+
+    def mark_paid_ad_pin_done(
+        self,
+        pin_id: int,
+        *,
+        status: str = "unpinned",
+        unpinned_at: float | None = None,
+    ) -> None:
+        ts = unpinned_at if unpinned_at is not None else time.time()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE paid_ad_pins
+                SET status = ?, unpinned_at = ?
+                WHERE id = ?
+                """,
+                (status, ts, int(pin_id)),
+            )
+
+    def get_paid_ads_summary(self, days: int = 30) -> dict[str, Any]:
+        cutoff = time.time() - max(1, days) * 86400.0
+        with self._lock:
+            rev_row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt, COALESCE(SUM(price_rub), 0) AS total
+                FROM paid_ad_campaigns
+                WHERE status != 'cancelled' AND created_at >= ?
+                """,
+                (cutoff,),
+            ).fetchone()
+            active_rows = self._conn.execute(
+                """
+                SELECT * FROM paid_ad_campaigns
+                WHERE status = 'active'
+                ORDER BY id DESC
+                LIMIT 20
+                """
+            ).fetchall()
+            pin_rows = self._conn.execute(
+                """
+                SELECT * FROM paid_ad_pins
+                WHERE status = 'pinned'
+                ORDER BY unpin_at ASC, id ASC
+                LIMIT 30
+                """
+            ).fetchall()
+        return {
+            "days": int(days),
+            "campaigns_count": int(rev_row["cnt"]) if rev_row else 0,
+            "revenue_rub": int(rev_row["total"]) if rev_row else 0,
+            "active_campaigns": [self._row_to_paid_ad_campaign(r) for r in active_rows],
+            "active_pins": [self._row_to_paid_ad_pin(r) for r in pin_rows],
+        }

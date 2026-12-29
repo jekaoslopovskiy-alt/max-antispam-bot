@@ -65,9 +65,30 @@ def test_caps_repeated_chars_and_length():
     assert res_rep.is_violation
     assert res_rep.matched_rule == "repeated_chars"
 
-    res_caps = detector.check_flood(
-        MessageSnapshot(chat_id=200, user_id=11, message_id="c1", text="СРОЧНО ПОСМОТРИТЕ СЮДА ВСЕ", timestamp=1.0),
+    # Короткий эмоциональный пост с эмодзи и знаками (< 45 букв) не должен блокироваться
+    res_short_caps = detector.check_flood(
+        MessageSnapshot(
+            chat_id=200,
+            user_id=11,
+            message_id="c0",
+            text="😭😭😭😭😭СТОООП ПОИСК‼‼‼‼‼ ГОСПАДИ😭😭😭НАШЛИИИ‼‼‼‼",
+            timestamp=1.0,
+        ),
         policy,
+    )
+    assert not res_short_caps.is_violation
+
+    # Длинное сообщение капсом (>= 45 букв) должно блокироваться
+    caps_policy = _policy(max_message_length=200, max_caps_ratio=0.75)
+    res_caps = detector.check_flood(
+        MessageSnapshot(
+            chat_id=200,
+            user_id=11,
+            message_id="c1",
+            text="СРОЧНО ПОСМОТРИТЕ СЮДА ВСЕ УЧАСТНИКИ НАШЕГО АВТОЧАТА ПРЯМО СЕЙЧАС ВАЖНО",
+            timestamp=2.0,
+        ),
+        caps_policy,
     )
     assert res_caps.is_violation
     assert res_caps.matched_rule == "caps_flood"

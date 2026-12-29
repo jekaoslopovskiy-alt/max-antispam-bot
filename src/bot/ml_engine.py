@@ -117,7 +117,7 @@ class LocalMLEngine:
                 allow_cnt += 1
             texts.append(cleaned)
             labels.append(y)
-            weights.append(3.0)
+            weights.append(1.5 if ex.reviewer_id == 0 else 3.0)
             rag_examples.append(ex)
             rag_texts.append(cleaned)
 

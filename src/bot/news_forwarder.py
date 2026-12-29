@@ -267,10 +267,11 @@ _NEWS_SYSTEM_PROMPT = (
     "   - \"irkutsk\": новости непосредственно об Иркутске (улицы, мосты, районы, ДТП, пробки, ближайшие пригороды Иркутска).\n"
     "   - \"angarsk\": новости непосредственно об Ангарске (Ангарский округ, улицы, ДТП, трасса Иркутск–Ангарск).\n"
     "   - \"shelekhov\": новости непосредственно о Шелехове (Шелеховский район, улицы, ДТП, трасса Иркутск–Шелехов).\n"
-    "   - Если новость про ДРУГОЙ город Иркутской области (Братск, Свирск, Зима, Новая Игирма, Усолье-Сибирское, "
-    "Черемхово, Тулун, Тайшет, Усть-Илимск, Усть-Кут, Бодайбо и т.п.) или про Иркутскую область в целом "
-    "(трассы области, гололёд/непогода, цены на топливо, отключения света, региональные законы для водителей) -> "
-    "укажи все три города: [\"irkutsk\", \"angarsk\", \"shelekhov\"].\n"
+    "   - Если новость про ДРУГОЙ далёкий город Иркутской области (Нижнеилимск, Братск, Свирск, Зима, Новая Игирма, Залари, "
+    "Усолье-Сибирское, Черемхово, Тулун, Тайшет, Усть-Илимск, Усть-Кут, Бодайбо и т.п.) — "
+    "указывай [\"irkutsk\", \"angarsk\", \"shelekhov\"] ТОЛЬКО если событие прямо касается федеральных трасс "
+    "(Р-255 «Сибирь», Р-258 «Байкал»), цен на топливо, региональной непогоды/гололёда или областных законов для водителей. "
+    "Локальные происшествия в далёких районах области без влияния на Иркутск/Ангарск/Шелехов -> cities: [].\n"
     "   - Если новость не про Иркутскую область: общероссийские законы/ПДД/штрафы, автообзоры, отзывы владельцев, "
     "историю авто или другие регионы -> cities: [].\n"
     "   - Если событие касается двух городов (например, ДТП на трассе между Иркутском и Ангарском) -> укажи оба; "
@@ -291,7 +292,7 @@ _NEWS_SYSTEM_PROMPT = (
     "   - 0.65..0.84: Заметные городские ДТП, розыск очевидцев, рейды ГИБДД, важные изменения дорожного движения в конкретном городе.\n"
     "   - 0.45..0.64: Обычные местные новости и происшествия, полезные или интересные водителям (ДТП без пострадавших, "
     "ремонт и чистка дорог, коммунальные работы, изменения маршрутов, областные новости для автомобилистов).\n"
-    "   - 0.00..0.44: Скучные отчёты, сухая бюрократия, незначительные заметки, запрещённые дайджесты.\n\n"
+    "   - 0.00..0.44: Скучные отчёты, шаблонные памятки ГИБДД (например, «ремень безопасности — не формальность»), сухая бюрократия, незначительные заметки, запрещённые дайджесты.\n\n"
     "Отвечай СТРОГО одним JSON-объектом без markdown-обёртки:\n"
     '{"cities": ["irkutsk"|"angarsk"|"shelekhov"], "digest_type": "none"|"fuel"|"evening_traffic"|"other_digest", '
     '"is_ad": true/false, "interest_score": 0.0..1.0, "reason": "краткое пояснение на русском до 14 слов"}'
@@ -432,11 +433,19 @@ def classify_digest_kind(
     if tags & _NIGHT_DIGEST_TAGS or _NIGHT_DIGEST_RE.search(lower_body):
         return DIGEST_OTHER
 
-    # 3. Дорожный дайджест с пробками: разрешаем ТОЛЬКО вечерний (и только для Иркутска)
+    # 3. Дорожный дайджест с пробками: разрешаем ТОЛЬКО вечерний (и только для Иркутска).
+    #    Экстренные новости о дневных пробках (например, «9 баллов в обед» с #пробки38) НЕ считаем запрещённым дайджестом.
     is_traffic_digest = bool(
         _TRAFFIC_DIGEST_RE.search(lower_body)
-        or "#пробки38" in tags
         or bool(tags & _EVENING_TRAFFIC_TAGS)
+        or (
+            "#пробки38" in tags
+            and (
+                _EVENING_TRAFFIC_MARKER_RE.search(lower_body)
+                or _NOON_DIGEST_RE.search(lower_body)
+                or _MORNING_DIGEST_RE.search(lower_body)
+            )
+        )
     )
     if is_traffic_digest:
         is_evening = bool(tags & _EVENING_TRAFFIC_TAGS or _EVENING_TRAFFIC_MARKER_RE.search(lower_body))
@@ -664,6 +673,26 @@ def local_midnight_timestamp(now_ts: float | None = None) -> float:
     dt = datetime.fromtimestamp(now_ts) if now_ts is not None else datetime.now()
     midnight = dt.replace(hour=0, minute=0, second=0, microsecond=0)
     return midnight.timestamp()
+
+
+def get_active_news_slot(
+    local_dt: datetime,
+    config: AppConfig,
+) -> tuple[str, float, float, int] | None:
+    """Для режима 2 новости/день возвращает активное окно: (имя, начало_ts, конец_ts, max_age_hours)."""
+    if config.news_daily_limit != 2:
+        return None
+    hour = local_dt.hour
+    day_base = local_dt.replace(minute=0, second=0, microsecond=0)
+    if config.news_morning_start <= hour < config.news_morning_end:
+        start_ts = day_base.replace(hour=config.news_morning_start).timestamp()
+        end_ts = day_base.replace(hour=config.news_morning_end).timestamp()
+        return ("morning", start_ts, end_ts, config.news_morning_max_age_hours)
+    if config.news_evening_start <= hour < config.news_evening_end:
+        start_ts = day_base.replace(hour=config.news_evening_start).timestamp()
+        end_ts = day_base.replace(hour=config.news_evening_end).timestamp()
+        return ("evening", start_ts, end_ts, config.news_max_age_hours)
+    return None
 
 
 class NewsForwarder:
@@ -1087,15 +1116,24 @@ class NewsForwarder:
 
             if self.config.news_daily_limit <= 0:
                 return []
-            if not force_send and not is_within_active_hours(
-                local_dt,
-                self.config.news_active_hours_start,
-                self.config.news_active_hours_end,
-            ):
-                return []
+
+            active_slot: tuple[str, float, float, int] | None = None
+            max_age_hours = self.config.news_max_age_hours
+            if not force_send:
+                if self.config.news_daily_limit == 2:
+                    active_slot = get_active_news_slot(local_dt, self.config)
+                    if active_slot is None:
+                        return []
+                    max_age_hours = active_slot[3]
+                elif not is_within_active_hours(
+                    local_dt,
+                    self.config.news_active_hours_start,
+                    self.config.news_active_hours_end,
+                ):
+                    return []
 
             midnight_ts = local_midnight_timestamp(current_ts)
-            min_pub = current_ts - max(1, self.config.news_max_age_hours) * 3600.0
+            min_pub = current_ts - max(1, max_age_hours) * 3600.0
             max_pub = (
                 current_ts
                 if force_send
@@ -1124,16 +1162,27 @@ class NewsForwarder:
                     continue
 
                 if not force_send:
-                    last_fwd_at, next_fwd_at = self.storage.get_news_chat_schedule_state(target_chat_id)
-                    if next_fwd_at is not None and current_ts < next_fwd_at:
-                        continue
-                    if last_fwd_at is not None and next_fwd_at is None:
-                        min_gap = max(
-                            60.0,
-                            (self.config.news_interval_minutes - self.config.news_interval_jitter_minutes) * 60.0,
+                    if active_slot is not None:
+                        _, slot_start, slot_end, _ = active_slot
+                        sent_in_slot = self.storage.count_forwarded_between_for_chat(
+                            channel_id,
+                            target_chat_id,
+                            slot_start,
+                            slot_end,
                         )
-                        if (current_ts - last_fwd_at) < min_gap:
+                        if sent_in_slot >= 1:
                             continue
+                    else:
+                        last_fwd_at, next_fwd_at = self.storage.get_news_chat_schedule_state(target_chat_id)
+                        if next_fwd_at is not None and current_ts < next_fwd_at:
+                            continue
+                        if last_fwd_at is not None and next_fwd_at is None:
+                            min_gap = max(
+                                60.0,
+                                (self.config.news_interval_minutes - self.config.news_interval_jitter_minutes) * 60.0,
+                            )
+                            if (current_ts - last_fwd_at) < min_gap:
+                                continue
 
                 candidates = self.storage.list_eligible_news_candidates_for_chat(
                     channel_id,
@@ -1143,9 +1192,23 @@ class NewsForwarder:
                     max_published_at=max_pub,
                     min_interest_score=self.config.news_min_interest_score,
                 )
+                candidates.sort(
+                    key=lambda p: (
+                        p.interest_score - 0.025 * max(0.0, (current_ts - p.published_at) / 3600.0),
+                        p.published_at,
+                    ),
+                    reverse=True,
+                )
 
                 chosen: ChannelNewsPost | None = None
                 for cand in candidates:
+                    if cand.digest_type == DIGEST_FUEL and self.storage.has_forwarded_digest_since(
+                        channel_id,
+                        target_chat_id,
+                        DIGEST_FUEL,
+                        current_ts - 24 * 3600.0,
+                    ):
+                        continue
                     if self._is_duplicate_of_forwarded_for_chat(cand, target_chat_id, current_ts):
                         if cand.target_cities == (city,) and not cand.forwarded_chat_ids:
                             self.storage.save_channel_news_evaluation(

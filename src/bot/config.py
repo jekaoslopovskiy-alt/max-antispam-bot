@@ -105,8 +105,9 @@ class ChatPolicy:
     duplicate_window_seconds: int = 60
     fuzzy_dup_ratio: int = 88
     max_caps_ratio: float = 0.75
-    max_message_length: int = 1800
+    max_message_length: int = 4000
     strikes_to_kick: int = 0
+    hard_spam_strikes_to_kick: int = 3
     block_on_kick: bool = False
     strike_ttl_hours: int = 24
     warn_in_chat: bool = False
@@ -127,6 +128,7 @@ class ChatPolicy:
     enable_local_ml: bool = True
     ml_block_threshold: float = 0.92
     ml_allow_threshold: float = 0.15
+    ml_escalate_threshold: float = 0.65
     enable_unshorten: bool = True
     enable_dnsbl: bool = True
 
@@ -164,7 +166,12 @@ class AppConfig:
     news_interval_jitter_minutes: int = 30
     news_active_hours_start: int = 9
     news_active_hours_end: int = 22
-    news_max_age_hours: int = 24
+    news_morning_start: int = 9
+    news_morning_end: int = 13
+    news_evening_start: int = 16
+    news_evening_end: int = 21
+    news_max_age_hours: int = 8
+    news_morning_max_age_hours: int = 12
     news_min_post_age_minutes: int = 3
     news_min_interest_score: float = 0.65
     news_poll_seconds: int = 180
@@ -182,8 +189,9 @@ class AppConfig:
     default_duplicate_window_seconds: int = 60
     default_fuzzy_dup_ratio: int = 88
     default_max_caps_ratio: float = 0.75
-    default_max_message_length: int = 1800
+    default_max_message_length: int = 4000
     default_strikes_to_kick: int = 0
+    default_hard_spam_strikes_to_kick: int = 3
     default_block_on_kick: bool = False
     default_strike_ttl_hours: int = 24
     default_warn_in_chat: bool = False
@@ -202,6 +210,7 @@ class AppConfig:
     default_enable_local_ml: bool = True
     default_ml_block_threshold: float = 0.92
     default_ml_allow_threshold: float = 0.15
+    default_ml_escalate_threshold: float = 0.65
     default_enable_unshorten: bool = True
     default_enable_dnsbl: bool = True
 
@@ -224,6 +233,7 @@ class AppConfig:
             max_caps_ratio=self.default_max_caps_ratio,
             max_message_length=self.default_max_message_length,
             strikes_to_kick=self.default_strikes_to_kick,
+            hard_spam_strikes_to_kick=self.default_hard_spam_strikes_to_kick,
             block_on_kick=self.default_block_on_kick,
             strike_ttl_hours=self.default_strike_ttl_hours,
             warn_in_chat=self.default_warn_in_chat,
@@ -242,6 +252,7 @@ class AppConfig:
             enable_local_ml=self.default_enable_local_ml,
             ml_block_threshold=self.default_ml_block_threshold,
             ml_allow_threshold=self.default_ml_allow_threshold,
+            ml_escalate_threshold=self.default_ml_escalate_threshold,
             enable_unshorten=self.default_enable_unshorten,
             enable_dnsbl=self.default_enable_dnsbl,
         )
@@ -303,7 +314,12 @@ class AppConfig:
             news_interval_jitter_minutes=max(0, _parse_int(os.getenv("NEWS_INTERVAL_JITTER_MINUTES"), 30)),
             news_active_hours_start=_parse_int(os.getenv("NEWS_ACTIVE_HOURS_START"), 9),
             news_active_hours_end=_parse_int(os.getenv("NEWS_ACTIVE_HOURS_END"), 22),
-            news_max_age_hours=max(1, _parse_int(os.getenv("NEWS_MAX_AGE_HOURS"), 24)),
+            news_morning_start=_parse_int(os.getenv("NEWS_MORNING_START"), 9),
+            news_morning_end=_parse_int(os.getenv("NEWS_MORNING_END"), 13),
+            news_evening_start=_parse_int(os.getenv("NEWS_EVENING_START"), 16),
+            news_evening_end=_parse_int(os.getenv("NEWS_EVENING_END"), 21),
+            news_max_age_hours=max(1, _parse_int(os.getenv("NEWS_MAX_AGE_HOURS"), 8)),
+            news_morning_max_age_hours=max(1, _parse_int(os.getenv("NEWS_MORNING_MAX_AGE_HOURS"), 12)),
             news_min_post_age_minutes=max(0, _parse_int(os.getenv("NEWS_MIN_POST_AGE_MINUTES"), 3)),
             news_min_interest_score=_parse_float(os.getenv("NEWS_MIN_INTEREST_SCORE"), 0.65),
             news_poll_seconds=max(30, _parse_int(os.getenv("NEWS_POLL_SECONDS"), 180)),
@@ -326,8 +342,9 @@ class AppConfig:
             ),
             default_fuzzy_dup_ratio=_parse_int(os.getenv("DEFAULT_FUZZY_DUP_RATIO"), 88),
             default_max_caps_ratio=_parse_float(os.getenv("DEFAULT_MAX_CAPS_RATIO"), 0.75),
-            default_max_message_length=_parse_int(os.getenv("DEFAULT_MAX_MESSAGE_LENGTH"), 1800),
+            default_max_message_length=_parse_int(os.getenv("DEFAULT_MAX_MESSAGE_LENGTH"), 4000),
             default_strikes_to_kick=_parse_int(os.getenv("DEFAULT_STRIKES_TO_KICK"), 0),
+            default_hard_spam_strikes_to_kick=_parse_int(os.getenv("DEFAULT_HARD_SPAM_STRIKES_TO_KICK"), 3),
             default_block_on_kick=_parse_bool(os.getenv("DEFAULT_BLOCK_ON_KICK"), False),
             default_strike_ttl_hours=_parse_int(os.getenv("DEFAULT_STRIKE_TTL_HOURS"), 24),
             default_warn_in_chat=_parse_bool(os.getenv("DEFAULT_WARN_IN_CHAT"), False),
@@ -350,6 +367,7 @@ class AppConfig:
             default_enable_local_ml=_parse_bool(os.getenv("DEFAULT_ENABLE_LOCAL_ML"), True),
             default_ml_block_threshold=_parse_float(os.getenv("DEFAULT_ML_BLOCK_THRESHOLD"), 0.92),
             default_ml_allow_threshold=_parse_float(os.getenv("DEFAULT_ML_ALLOW_THRESHOLD"), 0.15),
+            default_ml_escalate_threshold=_parse_float(os.getenv("DEFAULT_ML_ESCALATE_THRESHOLD"), 0.65),
             default_enable_unshorten=_parse_bool(os.getenv("DEFAULT_ENABLE_UNSHORTEN"), True),
             default_enable_dnsbl=_parse_bool(os.getenv("DEFAULT_ENABLE_DNSBL"), True),
         )
