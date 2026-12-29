@@ -202,6 +202,33 @@ class PaidAdManager:
                     exc,
                 )
 
+        if not sent_chats:
+            retry_at = now + 1800.0
+            self.storage.mark_paid_ad_post_sent(
+                campaign.id,
+                posts_sent=campaign.posts_sent,
+                pins_used=campaign.pins_used,
+                next_publish_at=retry_at,
+                completed=False,
+            )
+            action_logger.warning(
+                "PAID_AD_ALL_CHATS_FAILED campaign_id=%s tariff=%s failed=%s retry_at=%s",
+                campaign.id,
+                campaign.tariff_code,
+                len(failed_chats),
+                int(retry_at),
+            )
+            return {
+                "sent_chats": sent_chats,
+                "failed_chats": failed_chats,
+                "pinned_chats": pinned_chats,
+                "post_idx": campaign.posts_sent,
+                "total_posts": campaign.total_posts,
+                "completed": False,
+                "next_publish_at": retry_at,
+                "unpin_at": None,
+            }
+
         completed = post_idx >= campaign.total_posts
         next_publish_at = None if completed else compute_next_publish_time(now)
         new_pins_used = campaign.pins_used + (1 if pinned_chats else 0)

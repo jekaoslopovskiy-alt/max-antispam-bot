@@ -3194,7 +3194,7 @@ class ModerationController:
             return
 
         payload = (event.callback.payload or "").strip()
-        parts = payload.split(":")
+        parts: list[str] = [str(p) for p in payload.split(":")]
         if parts[0] == "adperm" and len(parts) == 4:
             await self._handle_adperm_callback(
                 event, chat_id, parts[1], parts[2], parts[3], editor_id, editor_name

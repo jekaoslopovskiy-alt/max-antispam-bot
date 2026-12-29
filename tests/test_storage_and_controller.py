@@ -20,7 +20,7 @@ from bot.main import configure_logging
 from bot.media_analyzer import ImageAnalysis, compute_phash
 from bot.storage import ModerationStorage
 
-EDITORIAL_ID = -81608972256578
+EDITORIAL_ID = -100000000001
 
 
 def _make_test_png() -> bytes:
@@ -171,7 +171,7 @@ async def test_phash_instant_block_and_cas_join_kick(tmp_path: Path):
             payload={"photo_id": 123, "token": "tok", "url": "https://i.oneme.ru/ad.jpg"},
         )
         # 1. Первый баннер идёт в LLM, затем редактор подтверждает «Правильно определено»
-        msg1 = _fake_message(chat_id=-76203331680995, user_id=77, mid="img-1", text="", attachments=[img_att])
+        msg1 = _fake_message(chat_id=-100000000013, user_id=77, mid="img-1", text="", attachments=[img_att])
         await controller.process_message(bot, msg1, timestamp_ms=1_000_000)
         assert fake_llm.classify.await_count == 1
         bot.delete_message.assert_awaited_once_with(message_id="img-1")
@@ -180,7 +180,7 @@ async def test_phash_instant_block_and_cas_join_kick(tmp_path: Path):
         await controller.handle_callback(cb_right)
 
         # 2. Повторная отправка этой же картинки блокируется мгновенно по pHash БЕЗ вызова LLM!
-        msg2 = _fake_message(chat_id=-76241528224483, user_id=78, mid="img-2", text="", attachments=[img_att])
+        msg2 = _fake_message(chat_id=-100000000012, user_id=78, mid="img-2", text="", attachments=[img_att])
         await controller.process_message(bot, msg2, timestamp_ms=1_005_000)
         assert fake_llm.classify.await_count == 1
         bot.delete_message.assert_awaited_with(message_id="img-2")
@@ -192,13 +192,13 @@ async def test_phash_instant_block_and_cas_join_kick(tmp_path: Path):
 
         join_event = SimpleNamespace(
             bot=bot,
-            chat_id=-76169630317283,
+            chat_id=-100000000011,
             user=SimpleNamespace(user_id=77, first_name="Spammer"),
             chat=SimpleNamespace(title="Автомобилисты | Ангарск"),
         )
         await controller.handle_user_added(join_event)
         bot.kick_chat_member.assert_awaited_once_with(
-            chat_id=-76169630317283, user_id=77, block=False
+            chat_id=-100000000011, user_id=77, block=False
         )
     finally:
         storage.close()
@@ -233,7 +233,7 @@ async def test_incident_card_extended_buttons_and_control_panel(tmp_path: Path):
 
     try:
         # Создаём инцидент с запрещённой ссылкой
-        chat_id = -76203331680995
+        chat_id = -100000000013
         msg = _fake_message(
             chat_id=chat_id,
             user_id=77,
@@ -387,8 +387,8 @@ async def test_marketplace_recommendation_with_reply_and_paid_ad_exemptions(tmp_
     bot = _fake_bot(admin_ids=(500,))
 
     try:
-        chat1 = -76203331680995
-        chat2 = -76241528224483
+        chat1 = -100000000013
+        chat2 = -100000000012
 
         # 1. Участник просит порекомендовать вещь, другой отвечает ссылкой на Ozon -> LLM получает reply_to_text и разрешает
         req_msg = _fake_message(chat1, user_id=101, mid="req-1", text="Посоветуйте хороший видеорегистратор?")
@@ -512,7 +512,7 @@ async def test_forwarded_ads_text_links_channel_and_images_are_blocked(tmp_path:
         cfg, storage, FloodDetector(), llm_classifier=fake_llm, media_analyzer=fake_media
     )
     bot = _fake_bot(admin_ids=(500,), img_bytes=png)
-    chat_id = -76203331680995
+    chat_id = -100000000013
 
     try:
         # 1. Пересылка рекламы из канала (body.text=None, link.sender=None, текст и ссылка внутри link.message)
@@ -662,7 +662,7 @@ def test_global_whitelist_backup_and_auto_learn(tmp_path: Path):
     storage = ModerationStorage(cfg.database_path, cfg)
     try:
         # 1. Общий белый список засеян на chat_id=0 и валидирует кривые домены
-        wl = storage.list_whitelist_domains(-76169630317283)
+        wl = storage.list_whitelist_domains(-100000000011)
         for dom in ("2gis.ru", "ircity.ru", "youtube.com", "docs.cntd.ru"):
             assert dom in DEFAULT_GLOBAL_WHITELIST_DOMAINS
             assert dom in wl
@@ -763,7 +763,7 @@ def test_editorial_ui_human_labels_and_keyboard_layout():
     from bot.handlers import format_incident_card, format_quality_report
     from bot.storage import DeletedIncident
 
-    kb = build_editorial_keyboard(42, chat_id=-76203331680995, domain_to_whitelist="example.ru")
+    kb = build_editorial_keyboard(42, chat_id=-100000000013, domain_to_whitelist="example.ru")
     row1 = kb.payload.buttons[0]
     assert [b.text for b in row1] == ["✅ Спам", "↩️ Вернуть"]
     assert [b.payload for b in row1] == ["mod:right:42", "mod:restore:42"]
@@ -771,7 +771,7 @@ def test_editorial_ui_human_labels_and_keyboard_layout():
     inc = DeletedIncident(
         id=42,
         created_at=1_700_000_000.0,
-        chat_id=-76203331680995,
+        chat_id=-100000000013,
         chat_title="Автомобилисты | Иркутск",
         user_id=99,
         user_name="Тест",
@@ -793,7 +793,7 @@ def test_editorial_ui_human_labels_and_keyboard_layout():
     card = format_incident_card(inc)
     assert "реклама в тексте (ИИ)" in card
     assert "[ad/llm_text_ad]" not in card
-    assert "-76203331680995" not in card
+    assert "-100000000013" not in card
 
     rep_txt = format_quality_report(
         {
@@ -829,7 +829,7 @@ def test_dtp38_competitor_hard_block(tmp_path: Path):
     from bot.config import ChatPolicy
 
     policy = ChatPolicy(
-        chat_id=-76203331680995,
+        chat_id=-100000000013,
         allow_private_ads=True,
         block_links=False,
     )
