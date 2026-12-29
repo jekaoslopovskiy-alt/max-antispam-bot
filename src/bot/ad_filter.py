@@ -161,16 +161,22 @@ _PHONE_RE = re.compile(r"(?<!\d)(?:\+7|8|7)[\s\-\(\)]*\d{3}[\s\-\(\)]*\d{3}[\s\-
 _TOKEN_RE = re.compile(r"[a-zа-яё0-9]{2,}")
 _MIXED_WORD_RE = re.compile(r"(?u)\b(?=[a-zа-яё]*[а-яё])(?=[a-zа-яё]*[a-z])[a-zа-яё]{4,}\b", re.IGNORECASE)
 
+# Запрещённые сторонние каналы-конкуренты (блокируются всегда, в т.ч. в новостях и подписях)
+_COMPETITOR_CHANNEL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<!\w)[дd][тt][пp][\s_\-./]*38(?!\d)", re.IGNORECASE),
+    re.compile(r"(?<!\w)дтп[\s_\-./]*тридцать[\s_\-]*восемь(?!\w)", re.IGNORECASE),
+)
+
 # Жёсткие стоп-фразы, которые всегда являются нежелательным спамом
 DEFAULT_HARD_AD_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(?:казино|casino|1win|melbet|1xbet|pin[\s\-]?up|mostbet|vulkan|вулкан|слоты|фриспин)\b"),
+    re.compile(r"\b(?:казино|casino|1win|melbet|1xbet|pin[\s\-]?up|mostbet|vulkan\s*(?:vegas|casino|royal|24|club|bet)|казино\s+вулкан|вулкан\s+(?:казино|вегас|рояль|удачи|24|клуб|ставки|слоты|онлайн|делюкс|платинум)|слоты|фриспин)\b"),
     re.compile(r"\b(?:ставки\s+на\s+спорт|договорн(?:ые|ой)\s+матч|прогнозы\s+на\s+спорт)\b"),
     re.compile(r"\b(?:крипт[аоы]|арбитраж\s+трафика|p2p[\s\-]?связк|пассивн(?:ый|ого)\s+доход|сигнал[ыа]\s+на\s+фьючерс)\b"),
     re.compile(r"\b(?:заработок\s+(?:от|в)\s+\d+|доход\s+от\s+\d+|удаленн(?:ая|ой)\s+работ[аеы]\s+от\s+\d+|подработка\s+в\s+телеграм)\b"),
     re.compile(r"\b(?:права\s+без\s+экзамен|водительское\s+удостоверение\s+без|купить\s+права|справка\s+гибдд\s+без)\b"),
     re.compile(r"\b(?:осаго\s+без\s+осмотра|диагностическая\s+карта\s+онлайн|техосмотр\s+без\s+заезда)\b"),
     re.compile(r"\b(?:пробив\s+по\s+баз|детализация\s+звонков|взлом\s+аккаунт)\b"),
-    re.compile(r"\b(?:интим\s+услуг|эскорт|закладк[иа]|мефедрон|шишки\s+опт|бот\s+автопродаж)\b"),
+    re.compile(r"\b(?:интим\s+услуг|эскорт|закладк[иа]\s+(?:в\s+городе|опт|клад|магнит|тайник|работа|курьер|тг|телеграм)|кладмен|закладчик\w*|мефедрон|шишки\s+опт|бот\s+автопродаж)\b"),
     re.compile(r"\b(?:раскрутка\s+(?:счета|канала|группы)|накрутка\s+подписчиков)\b"),
 )
 
@@ -423,6 +429,7 @@ def extract_urls(snapshot: MessageSnapshot, extra_texts: Iterable[str] = ()) -> 
         cleaned = strip_invisible(raw)
         if not cleaned:
             continue
+        cleaned = re.sub(r"(?i)(?<!\s)(https?://)", r" \1", cleaned)
         candidates.extend(_MESSENGER_INVITE_RE.findall(cleaned))
         candidates.extend(_URL_RE.findall(cleaned))
     for url in snapshot.markup_urls:
@@ -544,6 +551,35 @@ def _compile_banword_patterns(norm_word: str) -> tuple[re.Pattern[str], re.Patte
     )
 
 
+def matches_competitor_channel(
+    snapshot: MessageSnapshot,
+    *,
+    extra_urls: Iterable[str] = (),
+    extra_texts: Iterable[str] = (),
+) -> bool:
+    """Проверяет текст, вложения и все ссылки на упоминание запрещённого канала «ДТП 38»."""
+    raw_combined = " ".join(
+        part for part in (snapshot.text, *snapshot.attachment_texts, *extra_texts) if part
+    )
+    cleaned_lower = strip_invisible(raw_combined).lower()
+    # Не используем _LATIN_TO_CYRILLIC на всём тексте, т.к. цифра "3" заменяется на "з" ("38" -> "з8").
+    translit = translit_to_cyrillic(cleaned_lower) if cleaned_lower else ""
+    for pattern in _COMPETITOR_CHANNEL_PATTERNS:
+        if (cleaned_lower and pattern.search(cleaned_lower)) or (translit and pattern.search(translit)):
+            return True
+
+    all_urls: list[str] = list(extract_urls(snapshot, extra_texts))
+    for u in (*snapshot.markup_urls, *extra_urls):
+        if u:
+            all_urls.append(u)
+    for url in all_urls:
+        url_lower = strip_invisible(url).lower()
+        for pattern in _COMPETITOR_CHANNEL_PATTERNS:
+            if pattern.search(url_lower):
+                return True
+    return False
+
+
 def check_ad(
     snapshot: MessageSnapshot,
     policy: ChatPolicy,
@@ -554,6 +590,16 @@ def check_ad(
     extra_texts: Iterable[str] = (),
 ) -> ModerationDecision:
     """Быстрая локальная проверка на стоп-слова, ссылки, обходы и явную коммерческую рекламу."""
+    # 0. Запрещённый сторонний канал-конкурент («ДТП 38») блокируется всегда
+    if matches_competitor_channel(snapshot, extra_urls=extra_urls, extra_texts=extra_texts):
+        return ModerationDecision(
+            is_violation=True,
+            category="ad",
+            reason="запрещённый сторонний канал (ДТП 38)",
+            matched_rule="competitor_channel",
+            score=10,
+        )
+
     raw_combined = " ".join(
         part for part in (snapshot.text, *snapshot.attachment_texts, *extra_texts) if part
     )

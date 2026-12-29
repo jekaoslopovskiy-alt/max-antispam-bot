@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from bot.flood_filter import FloodDetector
 from bot.handlers import ModerationController, register_handlers
 from bot.llm_classifier import DeepSeekAdClassifier
 from bot.news_forwarder import NewsForwarder
+from bot.paid_ads import PaidAdManager
 from bot.storage import ModerationStorage
 
 logger = logging.getLogger(__name__)
@@ -86,14 +88,28 @@ async def _weekly_report_loop(
         await controller.send_quality_report(bot, days=7)
 
 
-async def _maintenance_loop(
+def _should_run_daily_backup(backup_dir: Path, max_age_hours: float = 20.0) -> bool:
+    if not backup_dir.is_dir():
+        return True
+    backups = sorted(
+        backup_dir.glob("moderation_*.db"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not backups:
+        return True
+    age_seconds = time.time() - backups[0].stat().st_mtime
+    return age_seconds >= max_age_hours * 3600.0
+
+
+async def _run_maintenance_cycle(
     storage: ModerationStorage,
     cfg: AppConfig,
-    interval_seconds: int = 12 * 3600,
+    controller: ModerationController,
+    *,
+    run_prune: bool,
 ) -> None:
-    """Периодически очищает устаревший кэш LLM, старые логи и резервные медиафайлы."""
-    while True:
-        await asyncio.sleep(interval_seconds)
+    if run_prune:
         try:
             pruned = await asyncio.to_thread(
                 storage.prune_old_data,
@@ -103,6 +119,40 @@ async def _maintenance_loop(
             action_logger.info("MAINTENANCE_PRUNE %s", pruned)
         except Exception as exc:
             logger.warning("MAINTENANCE_PRUNE_FAILED err=%s", exc)
+
+    try:
+        learned = await asyncio.to_thread(controller.run_auto_learn)
+        if learned:
+            action_logger.info("MAINTENANCE_AUTO_LEARN count=%s", learned)
+    except Exception as exc:
+        logger.warning("MAINTENANCE_AUTO_LEARN_FAILED err=%s", exc)
+
+    backup_dir = cfg.database_path.parent / "backups"
+    if _should_run_daily_backup(backup_dir):
+        try:
+            dest = await asyncio.to_thread(
+                storage.backup_database,
+                backup_dir=backup_dir,
+                keep_last=7,
+            )
+            if dest is not None:
+                action_logger.info("MAINTENANCE_BACKUP path=%s", dest)
+        except Exception as exc:
+            logger.warning("MAINTENANCE_BACKUP_FAILED err=%s", exc)
+
+
+async def _maintenance_loop(
+    storage: ModerationStorage,
+    cfg: AppConfig,
+    controller: ModerationController,
+    interval_seconds: int = 12 * 3600,
+) -> None:
+    """Периодически очищает кэш/логи, дообучает ML и делает ежедневный бэкап SQLite."""
+    await asyncio.sleep(45)
+    await _run_maintenance_cycle(storage, cfg, controller, run_prune=False)
+    while True:
+        await asyncio.sleep(interval_seconds)
+        await _run_maintenance_cycle(storage, cfg, controller, run_prune=True)
 
 
 async def _news_forward_loop(
@@ -121,6 +171,25 @@ async def _news_forward_loop(
         await asyncio.sleep(step)
 
 
+
+async def _paid_ads_loop(
+    bot: Bot,
+    paid_ad_manager: PaidAdManager,
+    storage: ModerationStorage,
+    poll_seconds: int = 60,
+) -> None:
+    """Периодически снимает истекшие закрепы и публикует плановые посты из рекламных пакетов."""
+    await asyncio.sleep(20)
+    step = max(30, poll_seconds)
+    while True:
+        try:
+            titles = {c.chat_id: c.title for c in storage.list_known_chats()}
+            await paid_ad_manager.run_tick(bot, chat_titles=titles)
+        except Exception as exc:
+            logger.warning("PAID_ADS_LOOP_TICK_FAILED err=%s", exc)
+        await asyncio.sleep(step)
+
+
 async def run_bot(config: AppConfig | None = None) -> None:
     cfg = config or AppConfig.from_env()
     configure_logging(cfg.log_file, cfg.log_level, cfg.actions_log_file)
@@ -129,12 +198,14 @@ async def run_bot(config: AppConfig | None = None) -> None:
     flood_detector = FloodDetector()
     llm_classifier = DeepSeekAdClassifier(cfg, storage=storage)
     news_forwarder = NewsForwarder(cfg, storage)
+    paid_ad_manager = PaidAdManager(cfg, storage)
     controller = ModerationController(
         cfg,
         storage,
         flood_detector,
         llm_classifier,
         news_forwarder=news_forwarder,
+        paid_ad_manager=paid_ad_manager,
     )
 
     bot = Bot(token=cfg.token)
@@ -147,6 +218,7 @@ async def run_bot(config: AppConfig | None = None) -> None:
     report_task: asyncio.Task[None] | None = None
     maint_task: asyncio.Task[None] | None = None
     news_task: asyncio.Task[None] | None = None
+    ads_task: asyncio.Task[None] | None = None
     try:
         me = await bot.get_me()
         action_logger.info(
@@ -168,6 +240,7 @@ async def run_bot(config: AppConfig | None = None) -> None:
             await bot.set_commands(
                 BotCommand(name="panel", description="Кнопочный пульт управления ботом"),
                 BotCommand(name="news", description="Автопересылка иркутских новостей из канала"),
+                BotCommand(name="ads", description="Оплаченная реклама: размещение, закрепы и выручка"),
                 BotCommand(name="help", description="Справка по управлению из редакции"),
                 BotCommand(name="chats", description="Список модерируемых чатов"),
                 BotCommand(name="status", description="Настройки и статистика"),
@@ -197,17 +270,18 @@ async def run_bot(config: AppConfig | None = None) -> None:
             report_task = asyncio.create_task(
                 _weekly_report_loop(bot, controller, cfg.weekly_report_interval_hours)
             )
-        maint_task = asyncio.create_task(_maintenance_loop(storage, cfg))
+        maint_task = asyncio.create_task(_maintenance_loop(storage, cfg, controller))
         if news_forwarder.is_configured:
             news_task = asyncio.create_task(
                 _news_forward_loop(bot, news_forwarder, cfg.news_poll_seconds)
             )
 
+        ads_task = asyncio.create_task(_paid_ads_loop(bot, paid_ad_manager, storage))
         await bot.delete_webhook()
         await dp.start_polling(bot)
     finally:
         action_logger.info("BOT_STOPPED освобождение ресурсов")
-        for bg_task in (report_task, maint_task, news_task):
+        for bg_task in (report_task, maint_task, news_task, ads_task):
             if bg_task is not None:
                 bg_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import time
 import uuid
 from collections import defaultdict, deque
@@ -45,6 +46,7 @@ from bot.ad_filter import (
     is_domain_whitelisted,
     is_marketplace_domain,
     is_marketplace_seller_url,
+    matches_competitor_channel,
     should_check_with_llm,
     strip_invisible,
 )
@@ -55,6 +57,7 @@ from bot.llm_classifier import DeepSeekAdClassifier, detect_image_mime
 from bot.media_analyzer import ImageAnalysis, MediaAnalyzer
 from bot.ml_engine import LocalMLEngine
 from bot.news_forwarder import NewsForwarder, format_forwarded_items_summary
+from bot.paid_ads import PAID_AD_TARIFFS, TARIFF_ORDER, PaidAdManager
 from bot.storage import DeletedIncident, FeedbackExample, ModerationStorage
 from bot.url_checker import UrlChecker
 
@@ -70,6 +73,28 @@ def _log_snippet(text: str, limit: int = 80) -> str:
 
 _ADMIN_CACHE_TTL_SECONDS = 300.0
 _MAX_REPORT_TEXT_LEN = 2500
+_WARN_COOLDOWN_SECONDS = 300.0
+_EDITORIAL_DEDUP_SECONDS = 900.0
+
+HARD_SPAM_RULES: frozenset[str] = frozenset({
+    "llm_text_ad",
+    "llm_vision_ad",
+    "hard_ad_pattern",
+    "image_phash_block",
+    "local_ml_ad",
+    "cross_chat_spam",
+    "ad_heuristic",
+    "malicious_url",
+    "competitor_channel",
+})
+
+SOFT_WARN_RULES: frozenset[str] = frozenset({
+    "disallowed_link",
+    "forward_ad",
+    "sandbox_or_raid_link",
+    "max_length",
+    "caps_flood",
+})
 
 _MIME_TO_EXT = {
     "image/png": "png",
@@ -256,6 +281,38 @@ def build_snapshot(message: Message, timestamp_ms: int) -> MessageSnapshot | Non
     )
 
 
+_RULE_LABELS: dict[str, str] = {
+    "llm_text_ad": "реклама в тексте (ИИ)",
+    "llm_vision_ad": "реклама на фото (ИИ)",
+    "disallowed_link": "внешняя ссылка",
+    "forward_ad": "рекламный репост",
+    "ad_heuristic": "признаки рекламы",
+    "hard_ad_pattern": "запрещённая реклама",
+    "competitor_channel": "сторонний канал (ДТП 38)",
+    "image_phash_block": "повтор рекламного баннера",
+    "local_ml_ad": "авто-фильтр рекламы",
+    "cross_chat_spam": "рассылка по разным чатам",
+    "malicious_url": "опасная ссылка",
+    "cas_banlist": "автор в чёрном списке",
+    "sandbox_or_raid_link": "ссылка от новичка",
+    "raid_forward": "пересылка во время рейда",
+    "marketplace_self_promo": "самореклама на маркетплейсе",
+    "caps_flood": "много заглавных букв",
+    "max_length": "слишком длинный текст",
+    "excessive_newlines": "флуд переносами",
+    "repeated_chars": "повторяющиеся символы",
+    "rate_limit": "слишком частые сообщения",
+    "duplicate_text": "повтор сообщения",
+    "fuzzy_duplicate": "похожие повторы",
+    "media_burst": "флуд стикерами/фото",
+    "custom_banword": "стоп-слово",
+}
+
+
+def _human_rule_label(rule: str) -> str:
+    return _RULE_LABELS.get(rule, rule)
+
+
 def build_editorial_keyboard(
     incident_id: int,
     *,
@@ -264,72 +321,70 @@ def build_editorial_keyboard(
     is_exempt: bool = False,
     is_cas_banned: bool = False,
 ) -> Any:
-    """Создаёт инлайн-кнопки разбора инцидента и быстрого управления ботом в чате редакции."""
+    """Создаёт понятные инлайн-кнопки разбора инцидента и быстрого управления ботом в Редакции."""
     kb = InlineKeyboardBuilder()
+    kb.row(
+        CallbackButton(
+            text="✅ Спам",
+            payload=f"mod:right:{incident_id}",
+            intent=Intent.POSITIVE,
+        ),
+        CallbackButton(
+            text="↩️ Вернуть",
+            payload=f"mod:restore:{incident_id}",
+            intent=Intent.DEFAULT,
+        ),
+    )
     if is_cas_banned:
         kick_btn = CallbackButton(
-            text="🔓 Снять CAS-бан",
+            text="🔓 Разбан",
             payload=f"mod:uncas:{incident_id}",
             intent=Intent.DEFAULT,
         )
     else:
         kick_btn = CallbackButton(
-            text="🚫 Удалить человека",
+            text="🚫 В бан",
             payload=f"mod:kick:{incident_id}",
             intent=Intent.NEGATIVE,
         )
-
     kb.row(
         kick_btn,
         CallbackButton(
-            text="↩️ Вернуть сообщение",
-            payload=f"mod:restore:{incident_id}",
-            intent=Intent.DEFAULT,
-        ),
-    )
-    kb.row(
-        CallbackButton(
-            text="❌ Неправильно определено",
+            text="❌ Ошибка",
             payload=f"mod:wrong:{incident_id}",
-            intent=Intent.NEGATIVE,
-        ),
-        CallbackButton(
-            text="✅ Правильно определено",
-            payload=f"mod:right:{incident_id}",
-            intent=Intent.POSITIVE,
+            intent=Intent.DEFAULT,
         ),
     )
 
-    quick_row: list[CallbackButton] = [
+    kb.row(
         CallbackButton(
-            text="🛡️ Убрать из исключений" if is_exempt else "🛡️ В исключения",
+            text="🛡 Снова проверять автора" if is_exempt else "🤝 Не проверять автора",
             payload=f"mod:{'unexempt' if is_exempt else 'exempt'}:{incident_id}",
             intent=Intent.DEFAULT,
         )
-    ]
+    )
     if domain_to_whitelist:
-        short_dom = domain_to_whitelist[:22]
-        quick_row.append(
+        short_dom = domain_to_whitelist[:20]
+        kb.row(
             CallbackButton(
                 text=f"🌐 Разрешить {short_dom}",
                 payload=f"mod:wl:{incident_id}",
                 intent=Intent.DEFAULT,
             )
         )
-    kb.row(*quick_row)
 
     nav_row: list[CallbackButton] = []
     if chat_id is not None:
         nav_row.append(
             CallbackButton(
-                text="⚙️ Настройки чата",
+                text="⚙️ Этот чат",
                 payload=f"ctrl:open:{chat_id}",
                 intent=Intent.DEFAULT,
             )
         )
     nav_row.append(
         CallbackButton(
-            text="🎛️ Пульт бота",
+            text="🎛 Пульт",
             payload="ctrl:open:0",
             intent=Intent.DEFAULT,
         )
@@ -363,31 +418,30 @@ def _extract_incident_whitelist_candidate(
 
 
 def format_incident_card(incident: DeletedIncident, extra_status: str | None = None) -> str:
-    """Форматирует карточку удалённого сообщения для чата редакции."""
-    username_part = f"@{incident.username}, " if incident.username else ""
+    """Форматирует понятную карточку удалённого сообщения для чата редакции."""
+    username_part = f" (@{incident.username})" if incident.username else ""
     body_text = incident.text.strip()
     if len(body_text) > _MAX_REPORT_TEXT_LEN:
         body_text = body_text[:_MAX_REPORT_TEXT_LEN] + "…"
     if not body_text:
-        body_text = "(текст отсутствует — вложение/фото)"
+        body_text = "(без текста — только фото или вложение)"
 
     lines = [
-        f"🗑️ Удалено сообщение #{incident.id}",
-        f"💬 Чат: {incident.chat_title} ({incident.chat_id})",
-        f"👤 Автор: {incident.user_name} ({username_part}id={incident.user_id})",
-        f"⚖️ Причина: [{incident.category}/{incident.matched_rule}] {incident.reason}",
+        f"🗑️ Удалено сообщение #{incident.id} · {incident.chat_title}",
+        f"👤 Автор: {incident.user_name}{username_part}",
+        f"⚖️ Причина: {_human_rule_label(incident.matched_rule)} — {incident.reason}",
         "",
         "📝 Текст сообщения:",
         body_text,
     ]
     if incident.attachment_texts:
-        lines.append(f"\n📎 Текст вложений: {incident.attachment_texts[:500]}")
+        lines.append(f"\n📎 Во вложении: {incident.attachment_texts[:500]}")
     if incident.ocr_text:
-        lines.append(f"🔎 OCR на фото: {incident.ocr_text[:400]}")
+        lines.append(f"🔎 Текст на фото: {incident.ocr_text[:400]}")
     if incident.markup_urls:
         lines.append("🔗 Ссылки: " + ", ".join(incident.markup_urls[:5]))
     if incident.media_paths:
-        lines.append(f"🖼️ Прикреплено фото: {len(incident.media_paths)}")
+        lines.append(f"🖼️ Фото: {len(incident.media_paths)} шт.")
     if extra_status:
         lines.append(f"\n{extra_status}")
     return "\n".join(lines)
@@ -401,20 +455,32 @@ def format_quality_report(report: dict[str, Any]) -> str:
     cache_pct = f"{report['llm_cache_rate'] * 100:.1f}%"
 
     lines = [
-        f"📈 Метрики антиспама за {days} дн.:",
+        f"📊 Отчёт и статистика за {days} дн.:",
         f"• Удалено сообщений: {report['deletions_total']} (реклама: {report['deletions_ad']}, флуд: {report['deletions_flood']}, киков: {report['kicks']})",
-        f"• Разметка редакции: {report['fb_total']} (верно: {report['fb_block']}, ошибка: {report['fb_allow']})",
-        f"• Точность (Precision): {prec} | Ложные срабатывания (FPR): {fpr}",
-        f"• Вызовы LLM: {report['llm_total']} (из кэша: {report['llm_cache_hits']} / {cache_pct}, ср. задержка: {report['llm_avg_latency_ms']} мс, Vision: {report['vision_calls']})",
-        f"• Токены LLM: prompt={report['prompt_tokens']}, completion={report['completion_tokens']}",
-        f"• База знаний: Local CAS={report['cas_count']} чел., pHash картинок={report['phash_count']}",
+        f"• Проверено редакцией: {report['fb_total']} (спам: {report['fb_block']}, ошибки: {report['fb_allow']})",
+        f"• Точность: {prec} · Ошибочных удалений: {fpr}",
+        f"• Проверки ИИ: {report['llm_total']} (из кэша: {report['llm_cache_hits']} / {cache_pct}, ср. ответ: {report['llm_avg_latency_ms']} мс, фото: {report['vision_calls']})",
+        f"• Токены ИИ: запрос {report['prompt_tokens']}, ответ {report['completion_tokens']}",
+        f"• Чёрный список: {report['cas_count']} чел. · База рекламных фото: {report['phash_count']} шт.",
     ]
     if report["top_rules"]:
-        top_str = ", ".join(f"{r}:{c}" for r, c in report["top_rules"])
-        lines.append(f"• Топ правил срабатываний: {top_str}")
+        top_str = ", ".join(f"{_human_rule_label(r)}: {c}" for r, c in report["top_rules"])
+        lines.append(f"• Чаще всего срабатывало: {top_str}")
     if report["fp_by_rule"]:
-        fp_str = ", ".join(f"{r}:{c}" for r, c in report["fp_by_rule"])
-        lines.append(f"• Ошибки по правилам: {fp_str}")
+        fp_str = ", ".join(f"{_human_rule_label(r)}: {c}" for r, c in report["fp_by_rule"])
+        lines.append(f"• Чаще всего ошибалось: {fp_str}")
+    eng = report.get("news_engagement") or {}
+    if eng.get("total_deliveries", 0) > 0:
+        lines.append("")
+        lines.append(
+            f"📰 Отклик на новости (60 мин после поста): {eng['total_deliveries']} пост., "
+            f"без ответов: {eng.get('silent_count', 0)}"
+        )
+        for item in eng.get("top_posts", [])[:5]:
+            snip = item.get("text_snippet") or "(без текста)"
+            lines.append(
+                f"• «{snip}» — {item['replies']} отв. ({item['unique_users']} чел.)"
+            )
     return "\n".join(lines)
 
 
@@ -525,6 +591,7 @@ class ModerationController:
         url_checker: UrlChecker | None = None,
         ml_engine: LocalMLEngine | None = None,
         news_forwarder: NewsForwarder | None = None,
+        paid_ad_manager: PaidAdManager | None = None,
     ) -> None:
         self.config = config
         self.storage = storage
@@ -535,6 +602,7 @@ class ModerationController:
         self.url_checker = url_checker or UrlChecker(config.safe_browsing_api_key)
         self.ml_engine = ml_engine or LocalMLEngine()
         self.news_forwarder = news_forwarder or NewsForwarder(config, storage)
+        self.paid_ad_manager = paid_ad_manager or PaidAdManager(config, storage)
         if config.news_source_channel_id is not None:
             self.storage.remove_known_chat(config.news_source_channel_id)
         self.admin_cache = AdminCache()
@@ -545,6 +613,10 @@ class ModerationController:
             lambda: deque(maxlen=10)
         )
         self._pending_forward_perms: dict[str, tuple[int | None, str, str]] = {}
+        self._awaiting_ad_editor: dict[int, float] = {}
+        self._ad_drafts: dict[str, dict[str, Any]] = {}
+        self._warn_cooldown: dict[tuple[int, int], float] = {}
+        self._recent_editorial_cards: dict[tuple[int, int, str, str], float] = {}
         self.refresh_feedback_cache()
         self.config.media_backup_dir.mkdir(parents=True, exist_ok=True)
 
@@ -554,6 +626,17 @@ class ModerationController:
         self._feedback_cache = all_fb
         self._feedback_version = self.storage.get_feedback_version()
         self.ml_engine.fit(all_fb)
+
+    def run_auto_learn(self, *, min_age_hours: float = 48.0, limit: int = 100) -> int:
+        """Автоматически подтверждает старые pending-инциденты по надёжным правилам и дообучает ML."""
+        count = self.storage.auto_confirm_pending_incidents(
+            min_age_hours=min_age_hours,
+            limit=limit,
+        )
+        if count > 0:
+            self.refresh_feedback_cache()
+            action_logger.info("AUTO_LEARN_CONFIRMED count=%s", count)
+        return count
 
     @staticmethod
     def _format_expiry_label(expires_at: float | None) -> str:
@@ -604,15 +687,47 @@ class ModerationController:
         kb = InlineKeyboardBuilder()
         if fwd_uid is not None:
             kb.row(
-                CallbackButton(text="✅ Автора на 7 дн.", payload=f"adperm:user:{fwd_uid}:7", intent=Intent.POSITIVE),
-                CallbackButton(text="✅ Автора на 30 дн.", payload=f"adperm:user:{fwd_uid}:30", intent=Intent.POSITIVE),
-                CallbackButton(text="♾️ Автора навсегда", payload=f"adperm:user:{fwd_uid}:0", intent=Intent.DEFAULT),
+                CallbackButton(
+                    text="✅ Разрешить автора на 7 дней",
+                    payload=f"adperm:user:{fwd_uid}:7",
+                    intent=Intent.POSITIVE,
+                )
+            )
+            kb.row(
+                CallbackButton(
+                    text="✅ Разрешить автора на 30 дней",
+                    payload=f"adperm:user:{fwd_uid}:30",
+                    intent=Intent.POSITIVE,
+                )
+            )
+            kb.row(
+                CallbackButton(
+                    text="♾️ Разрешить автора навсегда",
+                    payload=f"adperm:user:{fwd_uid}:0",
+                    intent=Intent.DEFAULT,
+                )
             )
         if fwd_text:
             kb.row(
-                CallbackButton(text="📝 Этот пост 7 дн.", payload=f"adperm:post:{token}:7", intent=Intent.DEFAULT),
-                CallbackButton(text="📝 Этот пост 30 дн.", payload=f"adperm:post:{token}:30", intent=Intent.DEFAULT),
-                CallbackButton(text="♾️ Пост навсегда", payload=f"adperm:post:{token}:0", intent=Intent.DEFAULT),
+                CallbackButton(
+                    text="📝 Разрешить пост на 7 дней",
+                    payload=f"adperm:post:{token}:7",
+                    intent=Intent.DEFAULT,
+                )
+            )
+            kb.row(
+                CallbackButton(
+                    text="📝 Разрешить пост на 30 дней",
+                    payload=f"adperm:post:{token}:30",
+                    intent=Intent.DEFAULT,
+                )
+            )
+            kb.row(
+                CallbackButton(
+                    text="♾️ Разрешить пост навсегда",
+                    payload=f"adperm:post:{token}:0",
+                    intent=Intent.DEFAULT,
+                )
             )
 
         author_line = f"👤 Автор: {fwd_name} (id={fwd_uid})" if fwd_uid is not None else "👤 Автор: скрыт настройками приватности"
@@ -785,6 +900,11 @@ class ModerationController:
             )
             help_atts: list[Any] = [kb.as_markup()]
             await bot.send_message(chat_id=chat_id, text=_format_help(), attachments=help_atts)
+            return True
+
+        if raw_cmd == "/ads":
+            text_out, markup = self._render_paid_ads_view(0)
+            await bot.send_message(chat_id=chat_id, text=text_out, attachments=[markup])
             return True
 
         if raw_cmd in ("/panel", "/menu", "/settings"):
@@ -1318,7 +1438,11 @@ class ModerationController:
             if not is_edit:
                 handled = await self.handle_editorial_command(bot, message)
                 if not handled:
-                    await self._handle_editorial_forward(bot, message)
+                    await_exp = self._awaiting_ad_editor.get(chat_id, 0.0)
+                    if await_exp > time.time():
+                        await self._capture_paid_ad_draft(bot, message)
+                    else:
+                        await self._handle_editorial_forward(bot, message)
             return
 
         if not is_edit and message.body and (message.body.text or "").strip().startswith("/"):
@@ -1520,8 +1644,18 @@ class ModerationController:
         decision = ModerationDecision(is_violation=False)
         banwords = self.storage.list_banwords(snapshot.chat_id)
 
-        # --- Слой 5: Быстрые локальные правила ---
-        if not is_editor_approved or banwords:
+        # --- Слой 5: Быстрые локальные правила (канал-конкурент блокируется даже при одобренном тексте) ---
+        if matches_competitor_channel(
+            snapshot, extra_urls=resolved_urls, extra_texts=extra_texts
+        ):
+            decision = ModerationDecision(
+                is_violation=True,
+                category="ad",
+                reason="запрещённый сторонний канал (ДТП 38)",
+                matched_rule="competitor_channel",
+                score=10,
+            )
+        elif not is_editor_approved or banwords:
             decision = check_ad(
                 snapshot,
                 policy,
@@ -1621,7 +1755,7 @@ class ModerationController:
                 and not raid_active
             ):
                 ml_skip_llm = True
-            elif p_spam > policy.ml_allow_threshold:
+            elif self.ml_engine.has_sufficient_feedback and p_spam >= policy.ml_escalate_threshold:
                 ml_uncertain = True
 
         # --- Слой 10: DeepSeek ML/Vision с RAG-поиском примеров и кэшем ---
@@ -1663,6 +1797,11 @@ class ModerationController:
 
         if not decision.is_violation:
             self.behavior.mark_clean_message(snapshot.chat_id, snapshot.user_id)
+            self.storage.record_news_engagement_hit(
+                snapshot.chat_id,
+                snapshot.user_id,
+                snapshot.timestamp,
+            )
             clean_txt = strip_invisible(snapshot.text)
             if clean_txt:
                 self._recent_messages[snapshot.chat_id].append(
@@ -1761,9 +1900,25 @@ class ModerationController:
             snapshot.user_id,
             decision.reason,
             policy.strike_ttl_hours,
+            rule=decision.matched_rule,
+        )
+        hard_strikes = (
+            self.storage.count_strikes_by_rules(
+                snapshot.chat_id,
+                snapshot.user_id,
+                HARD_SPAM_RULES,
+                policy.strike_ttl_hours,
+            )
+            if decision.matched_rule in HARD_SPAM_RULES
+            else 0
         )
 
-        if force_kick or (policy.strikes_to_kick > 0 and strikes >= policy.strikes_to_kick):
+        should_hard_kick = (
+            policy.hard_spam_strikes_to_kick > 0
+            and decision.matched_rule in HARD_SPAM_RULES
+            and hard_strikes >= policy.hard_spam_strikes_to_kick
+        )
+        if force_kick or (policy.strikes_to_kick > 0 and strikes >= policy.strikes_to_kick) or should_hard_kick:
             try:
                 await bot.kick_chat_member(
                     chat_id=snapshot.chat_id,
@@ -1827,9 +1982,51 @@ class ModerationController:
             reason=decision.reason,
         )
 
+        now_mono = time.monotonic()
+        if (policy.warn_in_chat or decision.matched_rule in SOFT_WARN_RULES) and action_taken == "deleted":
+            warn_key = (snapshot.chat_id, snapshot.user_id)
+            last_warn = self._warn_cooldown.get(warn_key, 0.0)
+            if now_mono - last_warn >= _WARN_COOLDOWN_SECONDS:
+                self._warn_cooldown[warn_key] = now_mono
+                warn_text = (
+                    f"Сообщение удалено автоматически ({decision.reason}). "
+                    "Если это ошибка, редакция проверит и восстановит его."
+                )
+                asyncio.create_task(
+                    self._send_temp_warning(
+                        bot,
+                        snapshot.chat_id,
+                        warn_text,
+                        max(5, policy.warn_autodelete_seconds),
+                    )
+                )
+
         editorial_id = self.config.editorial_chat_id
         if editorial_id is None:
             return
+
+        dedup_key = (
+            snapshot.chat_id,
+            snapshot.user_id,
+            decision.matched_rule,
+            strip_invisible(snapshot.text or ocr_text).lower()[:120],
+        )
+        last_card_ts = self._recent_editorial_cards.get(dedup_key)
+        if last_card_ts is not None and (now_mono - last_card_ts) < _EDITORIAL_DEDUP_SECONDS:
+            action_logger.info(
+                "EDITORIAL_REPORT_DEDUPED incident_id=%s chat=%s user=%s rule=%s",
+                incident_id,
+                snapshot.chat_id,
+                snapshot.user_id,
+                decision.matched_rule,
+            )
+            return
+        self._recent_editorial_cards[dedup_key] = now_mono
+        if len(self._recent_editorial_cards) > 500:
+            cutoff_m = now_mono - _EDITORIAL_DEDUP_SECONDS
+            self._recent_editorial_cards = {
+                k: v for k, v in self._recent_editorial_cards.items() if v >= cutoff_m
+            }
 
         incident = self.storage.get_incident(incident_id)
         if incident is None:
@@ -1859,6 +2056,22 @@ class ModerationController:
             )
         except Exception as exc:
             logger.error("EDITORIAL_REPORT_FAILED incident_id=%s err=%s", incident_id, exc)
+
+    async def _send_temp_warning(
+        self,
+        bot: Bot,
+        chat_id: int,
+        text: str,
+        delay_seconds: int,
+    ) -> None:
+        try:
+            sent = await bot.send_message(chat_id=chat_id, text=text)
+            warn_mid = getattr(getattr(getattr(sent, "message", None), "body", None), "mid", None)
+            if warn_mid:
+                await asyncio.sleep(delay_seconds)
+                await bot.delete_message(message_id=str(warn_mid))
+        except Exception as exc:
+            logger.debug("TEMP_WARNING_FAILED chat=%s err=%s", chat_id, exc)
 
     def _build_incident_keyboard(self, incident: DeletedIncident) -> Any:
         wl_domains = self.storage.list_whitelist_domains(incident.chat_id)
@@ -1894,21 +2107,21 @@ class ModerationController:
             self.storage.list_allowed_ad_rules(None if scope_chat == 0 else scope_chat, limit=200)
         )
 
-        scope_line = "Все чаты (по умолчанию)" if scope_chat == 0 else f"{title} · id {scope_chat}"
+        scope_line = "Все чаты" if scope_chat == 0 else title
         lines = [
             "🎛 Пульт управления ботом",
-            f"Область: {scope_line}",
+            f"📍 Чат: {scope_line}",
             "",
-            f"🛡 Модерация: {'включена' if policy.enabled else 'выключена'} · "
-            f"анти-рейд: {'активен' if raid_active else 'выкл'}",
-            f"🤖 DeepSeek: {_llm_mode_label(policy.llm_mode)} · "
+            f"🛡 Защита: {'ВКЛ' if policy.enabled else 'ВЫКЛ'} · "
+            f"анти-рейд: {'ВКЛ' if raid_active else 'ВЫКЛ'}",
+            f"🤖 Проверка ИИ: {_llm_mode_label(policy.llm_mode)} · "
             f"строгость: {_strictness_label(policy.ad_strictness)}",
         ]
         titles_map = {c.chat_id: c.title for c in known_chats}
         titles_map.update(self._chat_titles)
         news_badge = self.news_forwarder.get_summary_badge(chat_titles=titles_map)
         if news_badge["configured"]:
-            news_state_txt = "вкл" if news_badge["enabled"] else "выкл"
+            news_state_txt = "ВКЛ" if news_badge["enabled"] else "ВЫКЛ"
             per_chat = news_badge.get("per_chat") or []
             if per_chat:
                 breakdown = " · ".join(f"{lbl} {cnt}/{lim}" for lbl, cnt, lim in per_chat)
@@ -1918,9 +2131,10 @@ class ModerationController:
                     f"📰 Автоновости: {news_state_txt} · сегодня {news_badge['sent_today']}/{news_badge['limit']}"
                 )
         lines.append(
-            f"🧹 Удалено сообщений: {stats['total']} "
+            f"🧹 Удалено: {stats['total']} "
             f"(реклама {stats['ad']}, флуд {stats['flood']}, кики {stats['kicked']})"
         )
+        lines.append(f"🎓 Примеров в базе: {fb_stats['total']}")
         lines.append("")
         lines.append("Выберите раздел:")
         text_out = "\n".join(lines)
@@ -1928,7 +2142,14 @@ class ModerationController:
         kb = InlineKeyboardBuilder()
         kb.row(
             CallbackButton(
-                text="🛡 Модерация и правила",
+                text="📢 Оплаченная реклама",
+                payload=f"ctrl:ads:{scope_chat}",
+                intent=Intent.POSITIVE,
+            )
+        )
+        kb.row(
+            CallbackButton(
+                text="🛡 Настройки фильтра",
                 payload=f"ctrl:mod:{scope_chat}",
                 intent=Intent.DEFAULT,
             )
@@ -1943,42 +2164,42 @@ class ModerationController:
             )
         kb.row(
             CallbackButton(
-                text=f"💬 Чаты и выбор области ({len(known_chats)})",
+                text=f"💬 Выбрать чат ({len(known_chats)})",
                 payload=f"ctrl:chats:{scope_chat}",
                 intent=Intent.DEFAULT,
             )
         )
         kb.row(
             CallbackButton(
-                text="📈 Метрики модерации",
+                text="📊 Отчёт и статистика",
                 payload="ctrl:metrics:7",
                 intent=Intent.DEFAULT,
             )
         )
         kb.row(
             CallbackButton(
-                text="📝 Последние срабатывания",
+                text="📋 Последние удаления",
                 payload=f"ctrl:logs:{scope_chat}",
                 intent=Intent.DEFAULT,
             )
         )
         kb.row(
             CallbackButton(
-                text=f"🚫 Межчатовый бан · CAS ({cas_cnt})",
+                text=f"🚫 Чёрный список ({cas_cnt})",
                 payload=f"ctrl:cas:{scope_chat}",
                 intent=Intent.DEFAULT,
             )
         )
         kb.row(
             CallbackButton(
-                text=f"🤝 Реклама и исключения ({partners_cnt})",
+                text=f"🤝 Свои и реклама ({partners_cnt})",
                 payload=f"ctrl:partners:{scope_chat}",
                 intent=Intent.DEFAULT,
             )
         )
         kb.row(
             CallbackButton(
-                text=f"🎓 Обучение и списки ({fb_stats['total']})",
+                text="🌐 Сайты и стоп-слова",
                 payload=f"ctrl:learn:{scope_chat}",
                 intent=Intent.DEFAULT,
             )
@@ -1997,120 +2218,142 @@ class ModerationController:
         policy = self.storage.get_policy(scope_chat)
         known_chats = self.storage.list_known_chats()
         if scope_chat == 0:
-            title = "Все чаты (по умолчанию)"
+            title = "Все чаты"
             raid_active = any(self.behavior.is_raid_active(c.chat_id) for c in known_chats)
             raid_count = sum(1 for c in known_chats if self.behavior.is_raid_active(c.chat_id))
-            scope_line = "Все чаты (по умолчанию)"
+            scope_line = "Все чаты"
         else:
             title = await self._resolve_chat_title(bot, scope_chat)
             raid_active = self.behavior.is_raid_active(scope_chat)
             raid_count = 1 if raid_active else 0
-            scope_line = f"{title} · id {scope_chat}"
+            scope_line = title
 
         stats = self.storage.get_stats(None if scope_chat == 0 else scope_chat)
         bw_cnt = len(self.storage.list_banwords(scope_chat))
         wl_cnt = len(self.storage.list_whitelist_domains(scope_chat))
-        llm_txt = _llm_mode_label(policy.llm_mode) if self.llm_classifier.is_configured else "выключен"
-        kick_txt = "выкл" if policy.strikes_to_kick <= 0 else f"после {policy.strikes_to_kick} нарушений"
+        llm_txt = _llm_mode_label(policy.llm_mode) if self.llm_classifier.is_configured else "выкл"
+        kick_txt = "выкл" if policy.strikes_to_kick <= 0 else f"после {policy.strikes_to_kick} наруш."
+        hard_kick_txt = (
+            "выкл"
+            if policy.hard_spam_strikes_to_kick <= 0
+            else f"после {policy.hard_spam_strikes_to_kick} наруш."
+        )
         lines = [
-            "🛡 Модерация и правила",
+            "🛡 Настройки фильтра",
+            f"📍 Чат: {scope_line}",
             "",
-            f"Область: {scope_line}",
-            "Нажмите кнопку, чтобы изменить настройку.",
+            f"• Защита: {'ВКЛ' if policy.enabled else 'ВЫКЛ'} · анти-рейд: {'ВКЛ' if raid_active else 'ВЫКЛ'}",
+            f"• Проверка ИИ: {llm_txt} · строгость: {_strictness_label(policy.ad_strictness)}",
+            f"• Авто-кик спамеров: {hard_kick_txt} · за всё подряд: {kick_txt}",
+            f"• Авто-фильтр: {'ВКЛ' if policy.enable_local_ml else 'ВЫКЛ'} · текст на фото: {'ВКЛ' if policy.enable_ocr else 'ВЫКЛ'}",
+            f"• Внешние ссылки: {'блок' if policy.block_links else 'можно'} · репосты: {'проверять' if policy.block_forwards_with_ads else 'игнор'}",
+            f"• Ozon/WB: {'можно' if policy.allow_marketplace_links else 'блок'} · частные объявления: {'можно' if policy.allow_private_ads else 'блок'}",
+            f"• Стоп-слов: {bw_cnt} · разрешённых сайтов: {wl_cnt}",
+            f"• Удалено: {stats['total']} (реклама {stats['ad']}, флуд {stats['flood']}, кики {stats['kicked']})",
             "",
-            f"• Модерация: {'включена' if policy.enabled else 'выключена'} · "
-            f"анти-рейд: {'активен' if raid_active else 'выкл'}",
-            f"• DeepSeek: {llm_txt} · строгость: {_strictness_label(policy.ad_strictness)}",
-            f"• Авто-кик: {kick_txt} · локальный ML: {'вкл' if policy.enable_local_ml else 'выкл'}"
-            f" · OCR/QR: {'вкл' if policy.enable_ocr else 'выкл'}",
-            f"• Ссылки: {'блокируются' if policy.block_links else 'разрешены'}"
-            f" · репосты: {'проверяются' if policy.block_forwards_with_ads else 'игнорируются'}",
-            f"• Ozon/WB: {'разрешены с проверкой' if policy.allow_marketplace_links else 'блокируются'}"
-            f" · частные объявления: {'разрешены' if policy.allow_private_ads else 'запрещены'}",
-            f"• Стоп-слов: {bw_cnt} · белый список доменов: {wl_cnt}",
-            f"• Удалено сообщений: {stats['total']} "
-            f"(реклама {stats['ad']}, флуд {stats['flood']}, кики {stats['kicked']})",
+            "Нажмите кнопку, чтобы переключить:",
         ]
         text_out = "\n".join(lines)
 
         raid_label = (
-            f"🚨 Анти-рейд: активен ({raid_count})" if scope_chat == 0 and raid_active
-            else ("🚨 Анти-рейд: активен" if raid_active else "🛡 Анти-рейд: выкл")
+            f"🚨 Анти-рейд: ВКЛ ({raid_count})" if scope_chat == 0 and raid_active
+            else ("🚨 Анти-рейд: ВКЛ" if raid_active else "🛡 Анти-рейд: ВЫКЛ")
         )
         kick_label = (
-            "👢 Авто-кик: выключен"
+            "👢 Авто-кик за всё: Выкл"
             if policy.strikes_to_kick <= 0
-            else f"👢 Авто-кик: после {policy.strikes_to_kick} нарушений"
+            else f"👢 Авто-кик за всё: после {policy.strikes_to_kick} наруш."
         )
         kb = InlineKeyboardBuilder()
-        for btn in (
+        kb.row(
             CallbackButton(
-                text="✅ Модерация: включена" if policy.enabled else "⛔ Модерация: выключена",
+                text="✅ Защита: ВКЛ" if policy.enabled else "⛔ Защита: ВЫКЛ",
                 payload=f"ctrl:tog_mod:{scope_chat}",
                 intent=Intent.POSITIVE if policy.enabled else Intent.NEGATIVE,
-            ),
+            )
+        )
+        kb.row(
             CallbackButton(
                 text=raid_label,
                 payload=f"ctrl:tog_raid:{scope_chat}",
                 intent=Intent.NEGATIVE if raid_active else Intent.DEFAULT,
-            ),
+            )
+        )
+        kb.row(
+            CallbackButton(
+                text=f"🤖 Проверка ИИ: {llm_txt}",
+                payload=f"ctrl:cyc_llm:{scope_chat}",
+                intent=Intent.DEFAULT,
+            )
+        )
+        kb.row(
+            CallbackButton(
+                text=f"⚖️ Строгость: {_strictness_label(policy.ad_strictness)}",
+                payload=f"ctrl:cyc_str:{scope_chat}",
+                intent=Intent.DEFAULT,
+            )
+        )
+        kb.row(
+            CallbackButton(
+                text=f"🔗 Внешние ссылки: {'Блок' if policy.block_links else 'Можно'}",
+                payload=f"ctrl:tog_links:{scope_chat}",
+                intent=Intent.DEFAULT,
+            )
+        )
+        kb.row(
+            CallbackButton(
+                text=f"🛒 Ozon/WB: {'Можно' if policy.allow_marketplace_links else 'Блок'}",
+                payload=f"ctrl:tog_mkt:{scope_chat}",
+                intent=Intent.DEFAULT,
+            )
+        )
+        kb.row(
+            CallbackButton(
+                text=f"🏷 Частные объявления: {'Можно' if policy.allow_private_ads else 'Блок'}",
+                payload=f"ctrl:tog_priv:{scope_chat}",
+                intent=Intent.DEFAULT,
+            )
+        )
+        kb.row(
+            CallbackButton(
+                text=f"↪️ Репосты: {'Проверять' if policy.block_forwards_with_ads else 'Игнор'}",
+                payload=f"ctrl:tog_fwd:{scope_chat}",
+                intent=Intent.DEFAULT,
+            )
+        )
+        kb.row(
+            CallbackButton(
+                text=f"🖼 Текст на фото: {'ВКЛ' if policy.enable_ocr else 'ВЫКЛ'}",
+                payload=f"ctrl:tog_ocr:{scope_chat}",
+                intent=Intent.POSITIVE if policy.enable_ocr else Intent.DEFAULT,
+            )
+        )
+        kb.row(
+            CallbackButton(
+                text=f"🧠 Авто-фильтр: {'ВКЛ' if policy.enable_local_ml else 'ВЫКЛ'}",
+                payload=f"ctrl:tog_ml:{scope_chat}",
+                intent=Intent.POSITIVE if policy.enable_local_ml else Intent.DEFAULT,
+            )
+        )
+        kb.row(
             CallbackButton(
                 text=kick_label,
                 payload=f"ctrl:cyc_kick:{scope_chat}",
                 intent=Intent.DEFAULT,
-            ),
-            CallbackButton(
-                text=f"🤖 DeepSeek: {llm_txt} · изменить",
-                payload=f"ctrl:cyc_llm:{scope_chat}",
-                intent=Intent.DEFAULT,
-            ),
-            CallbackButton(
-                text=f"⚖ Строгость: {_strictness_label(policy.ad_strictness)} · изменить",
-                payload=f"ctrl:cyc_str:{scope_chat}",
-                intent=Intent.DEFAULT,
-            ),
-            CallbackButton(
-                text=f"🧠 Локальный ML: {'вкл' if policy.enable_local_ml else 'выкл'}",
-                payload=f"ctrl:tog_ml:{scope_chat}",
-                intent=Intent.POSITIVE if policy.enable_local_ml else Intent.DEFAULT,
-            ),
-            CallbackButton(
-                text=f"🔎 OCR/QR на фото: {'вкл' if policy.enable_ocr else 'выкл'}",
-                payload=f"ctrl:tog_ocr:{scope_chat}",
-                intent=Intent.POSITIVE if policy.enable_ocr else Intent.DEFAULT,
-            ),
-            CallbackButton(
-                text=f"🔗 Ссылки: {'блокируются' if policy.block_links else 'разрешены'}",
-                payload=f"ctrl:tog_links:{scope_chat}",
-                intent=Intent.DEFAULT,
-            ),
-            CallbackButton(
-                text=f"↪️ Репосты: {'проверяются' if policy.block_forwards_with_ads else 'игнорируются'}",
-                payload=f"ctrl:tog_fwd:{scope_chat}",
-                intent=Intent.DEFAULT,
-            ),
-            CallbackButton(
-                text=f"🛒 Ozon/WB: {'разрешены' if policy.allow_marketplace_links else 'блокируются'}",
-                payload=f"ctrl:tog_mkt:{scope_chat}",
-                intent=Intent.DEFAULT,
-            ),
-            CallbackButton(
-                text=f"🏷 Частные объявления: {'разрешены' if policy.allow_private_ads else 'запрещены'}",
-                payload=f"ctrl:tog_priv:{scope_chat}",
-                intent=Intent.DEFAULT,
-            ),
+            )
+        )
+        kb.row(
             CallbackButton(
                 text="🔄 Обновить",
                 payload=f"ctrl:mod:{scope_chat}",
                 intent=Intent.DEFAULT,
             ),
             CallbackButton(
-                text="◀️ В главное меню",
+                text="◀️ В меню",
                 payload=f"ctrl:panel:{scope_chat}",
                 intent=Intent.DEFAULT,
             ),
-        ):
-            kb.row(btn)
+        )
         return text_out, kb.as_markup()
 
     def _render_chats_picker(self, back_chat_id: int = 0) -> tuple[str, Any]:
@@ -2118,12 +2361,12 @@ class ModerationController:
         kb = InlineKeyboardBuilder()
         kb.row(
             CallbackButton(
-                text="🌐 Все чаты (по умолчанию)",
+                text="🌐 Все чаты сразу",
                 payload="ctrl:panel:0",
                 intent=Intent.POSITIVE,
             )
         )
-        lines = ["💬 Чаты и выбор области", "Нажмите на чат, чтобы открыть его настройки:"]
+        lines = ["💬 Выберите чат для настройки", "Нажмите на нужный чат:"]
         if not chats:
             lines.append("\nПока нет зафиксированных модерируемых чатов.")
         else:
@@ -2175,38 +2418,59 @@ class ModerationController:
 
     def _render_logs_view(self, scope_chat: int = 0) -> tuple[str, Any]:
         entries = self.storage.get_recent_logs(None if scope_chat == 0 else scope_chat, limit=10)
+        titles_map = {c.chat_id: c.title for c in self.storage.list_known_chats()}
+        titles_map.update(self._chat_titles)
+        action_labels = {
+            "deleted": "удалено",
+            "deleted+kicked": "удалено и бан",
+            "editorial_kick": "бан редактором",
+            "editorial_uncas": "снят бан",
+            "editorial_restore": "возвращено",
+            "feedback_allow": "ошибка",
+            "feedback_block": "подтверждён спам",
+            "editorial_exempt": "в «свои»",
+            "editorial_unexempt": "снова проверять",
+            "editorial_whitelist": "сайт разрешён",
+        }
         if not entries:
-            text_out = "📝 Журнал нарушений\nПока нет зафиксированных нарушений."
+            text_out = "📋 Последние удаления\nПока нет зафиксированных нарушений."
         else:
-            lines = ["📝 Журнал нарушений (последние 10):"]
+            lines = ["📋 Последние удаления (10 шт.):"]
             for e in entries:
-                dt = datetime.fromtimestamp(e.created_at).strftime("%d.%m %H:%M:%S")
-                lines.append(f"• [{dt}] chat={e.chat_id} user={e.user_id} | {e.category}: {e.reason} -> {e.action}")
+                dt = datetime.fromtimestamp(e.created_at).strftime("%d.%m %H:%M")
+                chat_lbl = titles_map.get(e.chat_id, f"Чат {e.chat_id}")
+                act_lbl = action_labels.get(e.action, e.action)
+                rule_lbl = _human_rule_label(e.rule) if e.rule else e.category
+                lines.append(f"• {dt} · {chat_lbl} · {rule_lbl} → {act_lbl}")
             text_out = "\n".join(lines)
         kb = InlineKeyboardBuilder()
-        kb.row(CallbackButton(text="🔄 Обновить", payload=f"ctrl:logs:{scope_chat}", intent=Intent.DEFAULT))
-        kb.row(CallbackButton(text="◀️ В главное меню", payload=f"ctrl:panel:{scope_chat}", intent=Intent.DEFAULT))
+        kb.row(
+            CallbackButton(text="🔄 Обновить", payload=f"ctrl:logs:{scope_chat}", intent=Intent.DEFAULT),
+            CallbackButton(text="◀️ В меню", payload=f"ctrl:panel:{scope_chat}", intent=Intent.DEFAULT),
+        )
         return text_out, kb.as_markup()
 
     def _render_cas_view(self, scope_chat: int = 0) -> tuple[str, Any]:
         bans = self.storage.list_cas_bans(limit=15)
         if not bans:
-            text_out = "🚫 Межчатовый бан (Local CAS) пуст.\n\nДобавить вручную: /cas add <user_id> [причина]"
+            text_out = "🚫 Чёрный список спамеров пуст.\n\nДобавить вручную: /cas add <user_id> [причина]"
         else:
-            lines = ["🚫 Межчатовый бан (Local CAS, показаны до 15):"]
+            lines = ["🚫 Чёрный список спамеров (показаны до 15):"]
             for b in bans:
-                lines.append(f"• user_id={b.user_id} — {b.reason}")
-            lines.append("\nУправление: /cas add|del <user_id> [причина]")
+                lines.append(f"• id={b.user_id} — {b.reason}")
+            lines.append("\nДобавить или убрать: /cas add|del <user_id> [причина]")
             text_out = "\n".join(lines)
         kb = InlineKeyboardBuilder()
-        kb.row(CallbackButton(text="🔄 Обновить", payload=f"ctrl:cas:{scope_chat}", intent=Intent.DEFAULT))
-        kb.row(CallbackButton(text="◀️ В главное меню", payload=f"ctrl:panel:{scope_chat}", intent=Intent.DEFAULT))
+        kb.row(
+            CallbackButton(text="🔄 Обновить", payload=f"ctrl:cas:{scope_chat}", intent=Intent.DEFAULT),
+            CallbackButton(text="◀️ В меню", payload=f"ctrl:panel:{scope_chat}", intent=Intent.DEFAULT),
+        )
         return text_out, kb.as_markup()
 
     def _render_partners_view(self, scope_chat: int = 0) -> tuple[str, Any]:
         exempts = self.storage.list_exempt_users(None if scope_chat == 0 else scope_chat, limit=20)
         rules = self.storage.list_allowed_ad_rules(None if scope_chat == 0 else scope_chat, limit=20)
-        lines = ["🤝 Разрешённая (оплаченная) реклама и исключения:"]
+        lines = ["🤝 Свои люди и оплаченная реклама:"]
         if exempts:
             lines.append("\n👤 Разрешённые пользователи:")
             for ex in exempts:
@@ -2232,9 +2496,368 @@ class ModerationController:
             "• /allow_post [дней] <ключевая фраза>"
         )
         kb = InlineKeyboardBuilder()
-        kb.row(CallbackButton(text="🔄 Обновить", payload=f"ctrl:partners:{scope_chat}", intent=Intent.DEFAULT))
-        kb.row(CallbackButton(text="◀️ В главное меню", payload=f"ctrl:panel:{scope_chat}", intent=Intent.DEFAULT))
+        kb.row(
+            CallbackButton(text="🔄 Обновить", payload=f"ctrl:partners:{scope_chat}", intent=Intent.DEFAULT),
+            CallbackButton(text="◀️ В меню", payload=f"ctrl:panel:{scope_chat}", intent=Intent.DEFAULT),
+        )
         return "\n".join(lines), kb.as_markup()
+
+
+    def _known_target_chat_ids(self) -> list[int]:
+        if self.config.news_target_chat_ids:
+            return list(self.config.news_target_chat_ids)
+        return [c.chat_id for c in self.storage.list_known_chats()]
+
+    def _chat_titles_map(self) -> dict[int, str]:
+        titles = {c.chat_id: c.title for c in self.storage.list_known_chats()}
+        titles.update(self._chat_titles)
+        return titles
+
+    def _render_paid_ads_view(self, back_chat_id: int = 0) -> tuple[str, Any]:
+        titles = self._chat_titles_map()
+        text_out = self.paid_ad_manager.format_ads_dashboard(chat_titles=titles, days=30)
+        summary = self.storage.get_paid_ads_summary(days=30)
+        kb = InlineKeyboardBuilder()
+        kb.row(
+            CallbackButton(
+                text="➕ Закинуть рекламу",
+                payload="adpub:new:0",
+                intent=Intent.POSITIVE,
+            )
+        )
+        for camp in summary["active_campaigns"][:3]:
+            kb.row(
+                CallbackButton(
+                    text=f"⏹ Остановить #{camp.id} ({camp.posts_sent}/{camp.total_posts})",
+                    payload=f"adpub:cancel:{camp.id}",
+                    intent=Intent.DEFAULT,
+                )
+            )
+        kb.row(
+            CallbackButton(
+                text="🔄 Обновить",
+                payload=f"ctrl:ads:{back_chat_id}",
+                intent=Intent.DEFAULT,
+            ),
+            CallbackButton(
+                text="◀️ В меню",
+                payload=f"ctrl:panel:{back_chat_id}",
+                intent=Intent.DEFAULT,
+            ),
+        )
+        return text_out, kb.as_markup()
+
+    def _render_ad_tariff_picker(self, draft_id: str, draft: dict[str, Any]) -> tuple[str, Any]:
+        preview = (draft["text"][:300] + "…") if len(draft["text"]) > 300 else (draft["text"] or "(без текста)")
+        img_cnt = len(draft["media_paths"])
+        img_line = f"\n🖼️ Фото: {img_cnt} шт." if img_cnt else ""
+        text_out = (
+            "📢 Выберите тариф для этого поста:\n\n"
+            f"{preview}{img_line}"
+        )
+        kb = InlineKeyboardBuilder()
+        for code in TARIFF_ORDER:
+            t = PAID_AD_TARIFFS[code]
+            kb.row(
+                CallbackButton(
+                    text=t.short_title,
+                    payload=f"adpub:tariff:{draft_id}:{code}",
+                    intent=Intent.DEFAULT,
+                )
+            )
+        kb.row(
+            CallbackButton(
+                text="❌ Отмена",
+                payload=f"adpub:abort:{draft_id}",
+                intent=Intent.NEGATIVE,
+            )
+        )
+        return text_out, kb.as_markup()
+
+    def _render_ad_chat_picker(self, draft_id: str, draft: dict[str, Any]) -> tuple[str, Any]:
+        tariff = PAID_AD_TARIFFS[draft["tariff_code"]]
+        all_chats = self._known_target_chat_ids()
+        titles = self._chat_titles_map()
+        selected: set[int] = draft["selected_chats"]
+        kb = InlineKeyboardBuilder()
+        kb.row(
+            CallbackButton(
+                text="🌐 Все чаты сразу",
+                payload=f"adpub:all:{draft_id}",
+                intent=Intent.DEFAULT,
+            )
+        )
+        for cid in all_chats:
+            mark = "✅" if cid in selected else "⬜"
+            short_title = titles.get(cid, f"Чат {cid}").replace("Автомобилисты | ", "")[:24]
+            kb.row(
+                CallbackButton(
+                    text=f"{mark} {short_title}",
+                    payload=f"adpub:chat:{draft_id}:{cid}",
+                    intent=Intent.DEFAULT,
+                )
+            )
+        kb.row(
+            CallbackButton(
+                text=f"🚀 Опубликовать ({len(selected)} чат.)",
+                payload=f"adpub:go:{draft_id}",
+                intent=Intent.POSITIVE,
+            )
+        )
+        kb.row(
+            CallbackButton(
+                text="❌ Отмена",
+                payload=f"adpub:abort:{draft_id}",
+                intent=Intent.NEGATIVE,
+            )
+        )
+        text_out = (
+            f"📢 Куда публикуем?\n"
+            f"• Тариф: {tariff.title} ({tariff.price_rub} ₽)\n"
+            f"• Выбрано чатов: {len(selected)} из {len(all_chats)}"
+        )
+        return text_out, kb.as_markup()
+
+    async def _download_ad_image(self, url: str) -> bytes | None:
+        import aiohttp
+
+        try:
+            async with (
+                aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as sess,
+                sess.get(url) as resp,
+            ):
+                if resp.status == 200:
+                    return await resp.read()
+        except Exception as exc:
+            logger.warning("PAID_AD_IMAGE_DOWNLOAD_FAILED url=%s err=%s", url, exc)
+        return None
+
+    async def _capture_paid_ad_draft(self, bot: Bot, message: Message) -> None:
+        chat_id = message.recipient.chat_id
+        if chat_id is None:
+            return
+        self._awaiting_ad_editor.pop(chat_id, None)
+
+        linked_msg = getattr(message.link, "message", None) if message.link else None
+        raw_text = (
+            (message.body.text if message.body else None)
+            or getattr(linked_msg, "text", None)
+            or ""
+        ).strip()
+
+        image_urls: list[str] = []
+        raw_atts = list(getattr(message.body, "attachments", None) or [])
+        if linked_msg is not None:
+            raw_atts.extend(getattr(linked_msg, "attachments", None) or [])
+        for att in raw_atts:
+            att_type = str(getattr(att, "type", "")).lower()
+            payload_obj = getattr(att, "payload", None)
+            url = getattr(payload_obj, "url", None) if payload_obj is not None else None
+            if url and ("image" in att_type or "photo" in att_type):
+                image_urls.append(str(url))
+
+        media_paths: list[str] = []
+        if image_urls:
+            self.paid_ad_manager.media_dir.mkdir(parents=True, exist_ok=True)
+            for idx, url in enumerate(image_urls[:4]):
+                data = await self._download_ad_image(url)
+                if not data:
+                    continue
+                fname = f"ad_{int(time.time())}_{idx}.jpg"
+                out_path = self.paid_ad_manager.media_dir / fname
+                await asyncio.to_thread(out_path.write_bytes, data)
+                media_paths.append(str(out_path))
+
+        if not raw_text and not media_paths:
+            await bot.send_message(
+                chat_id=chat_id,
+                text="⚠️ В сообщении нет ни текста, ни фото. Нажмите «➕ Закинуть рекламу» и отправьте пост заново.",
+            )
+            return
+
+        draft_id = secrets.token_hex(4)
+        if len(self._ad_drafts) >= 50:
+            oldest = next(iter(self._ad_drafts))
+            self._ad_drafts.pop(oldest, None)
+        user_id = message.sender.user_id if message.sender else None
+        self._ad_drafts[draft_id] = {
+            "text": raw_text,
+            "media_paths": tuple(media_paths),
+            "tariff_code": "single",
+            "selected_chats": set(self._known_target_chat_ids()),
+            "created_by": user_id,
+        }
+        text_out, markup = self._render_ad_tariff_picker(draft_id, self._ad_drafts[draft_id])
+        await bot.send_message(chat_id=chat_id, text=text_out, attachments=[markup])
+
+    async def _handle_adpub_callback(
+        self,
+        event: MessageCallback,
+        bot: Bot,
+        editorial_chat_id: int,
+        parts: list[str],
+        editor_id: int,
+        editor_name: str,
+    ) -> None:
+        action = parts[1] if len(parts) > 1 else ""
+        if action == "new":
+            self._awaiting_ad_editor[editorial_chat_id] = time.time() + 600.0
+            kb = InlineKeyboardBuilder()
+            kb.row(CallbackButton(text="❌ Отмена", payload="adpub:abort:0", intent=Intent.NEGATIVE))
+            await self._safe_callback_reply(
+                event,
+                editorial_chat_id,
+                "Жду рекламный пост",
+                "📢 Отправьте сюда готовый рекламный пост (текст, фото или перешлите сообщение).\n\nПосле этого выберите тариф и чаты.",
+                new_attachments=[kb.as_markup()],
+            )
+            return
+
+        if action == "abort":
+            self._awaiting_ad_editor.pop(editorial_chat_id, None)
+            draft_id = parts[2] if len(parts) > 2 else ""
+            if draft_id and draft_id != "0":
+                self._ad_drafts.pop(draft_id, None)
+            await self._safe_callback_reply(
+                event,
+                editorial_chat_id,
+                "Отменено",
+                "❌ Публикация рекламы отменена.",
+                new_attachments=[],
+            )
+            return
+
+        if action == "cancel" and len(parts) >= 3:
+            try:
+                camp_id = int(parts[2])
+            except ValueError:
+                return
+            ok = self.storage.cancel_paid_ad_campaign(camp_id)
+            notice = f"Пакет #{camp_id} остановлен" if ok else "Пакет уже завершён"
+            text_out, markup = self._render_paid_ads_view(0)
+            await self._safe_callback_reply(
+                event, editorial_chat_id, notice, text_out, new_attachments=[markup]
+            )
+            return
+
+        if action == "tariff" and len(parts) == 4:
+            draft_id, tariff_code = parts[2], parts[3]
+            draft = self._ad_drafts.get(draft_id)
+            if draft is None or tariff_code not in PAID_AD_TARIFFS:
+                await self._safe_callback_reply(event, editorial_chat_id, "Черновик устарел. Нажмите «Закинуть рекламу» заново.")
+                return
+            draft["tariff_code"] = tariff_code
+            draft["selected_chats"] = set(self._known_target_chat_ids())
+            text_out, markup = self._render_ad_chat_picker(draft_id, draft)
+            await self._safe_callback_reply(
+                event, editorial_chat_id, "Выберите чаты", text_out, new_attachments=[markup]
+            )
+            return
+
+        if action == "all" and len(parts) >= 3:
+            draft_id = parts[2]
+            draft = self._ad_drafts.get(draft_id)
+            if draft is None:
+                await self._safe_callback_reply(event, editorial_chat_id, "Черновик устарел.")
+                return
+            draft["selected_chats"] = set(self._known_target_chat_ids())
+            text_out, markup = self._render_ad_chat_picker(draft_id, draft)
+            await self._safe_callback_reply(
+                event, editorial_chat_id, "Выбраны все чаты", text_out, new_attachments=[markup]
+            )
+            return
+
+        if action == "chat" and len(parts) == 4:
+            draft_id = parts[2]
+            draft = self._ad_drafts.get(draft_id)
+            if draft is None:
+                await self._safe_callback_reply(event, editorial_chat_id, "Черновик устарел.")
+                return
+            try:
+                cid = int(parts[3])
+            except ValueError:
+                return
+            sel: set[int] = draft["selected_chats"]
+            if cid in sel:
+                sel.discard(cid)
+            else:
+                sel.add(cid)
+            text_out, markup = self._render_ad_chat_picker(draft_id, draft)
+            await self._safe_callback_reply(
+                event, editorial_chat_id, "Обновлено", text_out, new_attachments=[markup]
+            )
+            return
+
+        if action == "go" and len(parts) >= 3:
+            draft_id = parts[2]
+            draft = self._ad_drafts.get(draft_id)
+            if draft is None:
+                await self._safe_callback_reply(event, editorial_chat_id, "Черновик устарел.")
+                return
+            selected = [cid for cid in self._known_target_chat_ids() if cid in draft["selected_chats"]]
+            if not selected:
+                await self._safe_callback_reply(event, editorial_chat_id, "Выберите хотя бы один чат.")
+                return
+            self._ad_drafts.pop(draft_id, None)
+            tariff = PAID_AD_TARIFFS[draft["tariff_code"]]
+            if draft["text"]:
+                self.storage.add_allowed_ad_rule(
+                    0,
+                    draft["text"][:200],
+                    note=f"оплачено: {tariff.title} ({tariff.price_rub} ₽)",
+                    days=float(tariff.duration_days),
+                    added_by=editor_id,
+                )
+            camp_id = self.storage.create_paid_ad_campaign(
+                created_by=editor_id,
+                tariff_code=tariff.code,
+                tariff_title=tariff.title,
+                price_rub=tariff.price_rub,
+                text=draft["text"],
+                media_paths=draft["media_paths"],
+                target_chat_ids=tuple(selected),
+                total_posts=tariff.total_posts,
+                pin_hours=tariff.pin_hours,
+                pin_count=tariff.pin_count,
+                note=f"разместил: {editor_name}",
+            )
+            camp = self.storage.get_paid_ad_campaign(camp_id)
+            if camp is None:
+                await self._safe_callback_reply(event, editorial_chat_id, "Ошибка сохранения рекламы.")
+                return
+            titles = self._chat_titles_map()
+            res = await self.paid_ad_manager.publish_campaign_post(bot, camp, chat_titles=titles)
+            sent_names = ", ".join(titles.get(c, str(c)) for c in res["sent_chats"]) or "ни в один"
+            lines = [
+                f"✅ Реклама #{camp_id} опубликована ({tariff.title} — {tariff.price_rub} ₽)",
+                f"• Чаты: {sent_names}",
+                f"• Выход: {res['post_idx']} из {res['total_posts']}",
+            ]
+            if res["pinned_chats"]:
+                unpin_str = (
+                    datetime.fromtimestamp(res["unpin_at"]).strftime("%d.%m %H:%M")
+                    if res["unpin_at"]
+                    else ""
+                )
+                lines.append(f"• Закреплено до: {unpin_str}")
+            if res["next_publish_at"]:
+                next_str = datetime.fromtimestamp(res["next_publish_at"]).strftime("%d.%m %H:%M")
+                lines.append(f"• Следующий автовыход: {next_str}")
+            if res["failed_chats"]:
+                lines.append(f"• Ошибок отправки: {len(res['failed_chats'])}")
+            kb = InlineKeyboardBuilder()
+            kb.row(
+                CallbackButton(text="📢 Реклама", payload="ctrl:ads:0", intent=Intent.DEFAULT),
+                CallbackButton(text="🎛 В меню", payload="ctrl:panel:0", intent=Intent.DEFAULT),
+            )
+            await self._safe_callback_reply(
+                event,
+                editorial_chat_id,
+                f"Опубликовано ({len(res['sent_chats'])} чат.)",
+                "\n".join(lines),
+                new_attachments=[kb.as_markup()],
+            )
+            return
 
     def _render_news_view(self, back_chat_id: int = 0) -> tuple[str, Any]:
         titles = {c.chat_id: c.title for c in self.storage.list_known_chats()}
@@ -2245,28 +2868,28 @@ class ModerationController:
         if self.news_forwarder.is_configured:
             kb.row(
                 CallbackButton(
-                    text="🟢 Автопересылка: включена" if enabled else "🔴 Автопересылка: выключена",
+                    text="🟢 Автоновости: ВКЛ" if enabled else "🔴 Автоновости: ВЫКЛ",
                     payload=f"ctrl:news_tog:{back_chat_id}",
                     intent=Intent.POSITIVE if enabled else Intent.NEGATIVE,
                 )
             )
             kb.row(
                 CallbackButton(
-                    text="🔄 Проверить канал",
+                    text="🔄 Проверить канал сейчас",
                     payload=f"ctrl:news_sync:{back_chat_id}",
                     intent=Intent.DEFAULT,
                 )
             )
             kb.row(
                 CallbackButton(
-                    text="📤 Переслать подходящую новость",
+                    text="📤 Отправить новость сейчас",
                     payload=f"ctrl:news_now:{back_chat_id}",
                     intent=Intent.DEFAULT,
                 )
             )
             kb.row(
                 CallbackButton(
-                    text="◀️ В главное меню",
+                    text="◀️ В меню",
                     payload=f"ctrl:panel:{back_chat_id}",
                     intent=Intent.DEFAULT,
                 )
@@ -2353,16 +2976,18 @@ class ModerationController:
         words_preview = ", ".join(words[:20]) + ("…" if len(words) > 20 else "") if words else "список пуст"
         dom_preview = ", ".join(domains[:20]) + ("…" if len(domains) > 20 else "") if domains else "список пуст"
         text_out = (
-            f"🎓 Обучение и списки (область: {'все чаты' if scope_chat == 0 else scope_chat}):\n"
-            f"• Размечено примеров: {fb['total']} (спам: {fb['block']}, норма: {fb['allow']})\n"
-            f"• Локальный ML авто-порог: {'активен' if self.ml_engine.has_sufficient_feedback else 'собираем базу (нужно ≥10+10)'}\n\n"
+            f"🌐 Белый список сайтов, стоп-слова и обучение\n"
+            f"• Примеров в базе: {fb['total']} (спам: {fb['block']}, не спам: {fb['allow']})\n"
+            f"• Авто-фильтр: {'работает' if self.ml_engine.has_sufficient_feedback else 'собираем примеры (нужно по 10 спам и не спам)'}\n\n"
             f"🚫 Стоп-слова ({len(words)}): {words_preview}\n"
-            f"🌐 Белый список доменов ({len(domains)}): {dom_preview}\n\n"
-            f"Команды: /banword add|del <слово>, /whitelist add|del <домен>, /exempt <user_id>"
+            f"🌐 Разрешённые сайты ({len(domains)}): {dom_preview}\n\n"
+            f"Добавить или убрать: /banword add|del <слово>, /whitelist add|del <сайт>"
         )
         kb = InlineKeyboardBuilder()
-        kb.row(CallbackButton(text="🔄 Обновить", payload=f"ctrl:learn:{scope_chat}", intent=Intent.DEFAULT))
-        kb.row(CallbackButton(text="◀️ В главное меню", payload=f"ctrl:panel:{scope_chat}", intent=Intent.DEFAULT))
+        kb.row(
+            CallbackButton(text="🔄 Обновить", payload=f"ctrl:learn:{scope_chat}", intent=Intent.DEFAULT),
+            CallbackButton(text="◀️ В меню", payload=f"ctrl:panel:{scope_chat}", intent=Intent.DEFAULT),
+        )
         return text_out, kb.as_markup()
 
     async def _handle_control_callback(
@@ -2428,6 +3053,12 @@ class ModerationController:
             await self._safe_callback_reply(
                 event, editorial_chat_id, "Local CAS", text_out, new_attachments=[markup]
             )
+            return
+
+        if action == "ads":
+            action_logger.info("CONTROL_PANEL_ACTION editor=%r action=ads target=%s", editor_name, target_id)
+            text_out, markup = self._render_paid_ads_view(target_id)
+            await self._safe_callback_reply(event, editorial_chat_id, "Оплаченная реклама", text_out, new_attachments=[markup])
             return
 
         if action == "learn":
@@ -2569,6 +3200,9 @@ class ModerationController:
                 event, chat_id, parts[1], parts[2], parts[3], editor_id, editor_name
             )
             return
+        if parts[0] == "adpub":
+            await self._handle_adpub_callback(event, bot, chat_id, parts, editor_id, editor_name)
+            return
         if len(parts) != 3:
             return
 
@@ -2622,7 +3256,7 @@ class ModerationController:
                     incident.user_id,
                     editor_id,
                 )
-                status_line = f"🚫 Пользователь {incident.user_id} исключён и внесён в Local CAS ({editor_name}, {ts_str})"
+                status_line = f"🚫 Спамер удалён и добавлен в общий чёрный список ({editor_name}, {ts_str})"
                 await self._safe_callback_reply(
                     event,
                     chat_id,
@@ -2655,7 +3289,7 @@ class ModerationController:
                 editor_id,
             )
             status_line = (
-                f"🔓 Пользователь {incident.user_id} убран из Local CAS ({editor_name}, {ts_str})"
+                f"🔓 Автор убран из чёрного списка ({editor_name}, {ts_str})"
                 if removed
                 else f"ℹ️ Пользователь {incident.user_id} уже отсутствует в Local CAS ({editor_name}, {ts_str})"
             )
@@ -2705,7 +3339,7 @@ class ModerationController:
                     incident.user_id,
                     editor_id,
                 )
-                status_line = f"↩️ Сообщение возвращено в чат ({editor_name}, {ts_str})"
+                status_line = f"↩️ Сообщение возвращено в чат — бот запомнил ({editor_name}, {ts_str})"
                 await self._safe_callback_reply(
                     event,
                     chat_id,
@@ -2738,7 +3372,7 @@ class ModerationController:
                 incident.matched_rule,
                 editor_id,
             )
-            status_line = f"❌ Помечено как ошибка — фильтр, pHash и ML обновлены ({editor_name}, {ts_str})"
+            status_line = f"❌ Помечено как ошибка — бот запомнил, что это не спам ({editor_name}, {ts_str})"
             await self._safe_callback_reply(
                 event,
                 chat_id,
@@ -2767,7 +3401,7 @@ class ModerationController:
                 incident.matched_rule,
                 editor_id,
             )
-            status_line = f"✅ Подтверждено — пример и pHash добавлены в базу ({editor_name}, {ts_str})"
+            status_line = f"✅ Подтверждено как спам — бот запомнил ({editor_name}, {ts_str})"
             await self._safe_callback_reply(
                 event,
                 chat_id,
@@ -2796,7 +3430,7 @@ class ModerationController:
                 incident.user_id,
                 editor_id,
             )
-            status_line = f"🛡️ Пользователь {incident.user_id} добавлен в исключения чата ({editor_name}, {ts_str})"
+            status_line = f"🤝 Автор добавлен в «свои» — бот не будет его проверять ({editor_name}, {ts_str})"
             await self._safe_callback_reply(
                 event,
                 chat_id,
@@ -2824,7 +3458,7 @@ class ModerationController:
                 incident.user_id,
                 editor_id,
             )
-            status_line = f"🛡️ Пользователь {incident.user_id} убран из исключений ({editor_name}, {ts_str})"
+            status_line = f"🛡️ Автор снова проверяется ботом ({editor_name}, {ts_str})"
             await self._safe_callback_reply(
                 event,
                 chat_id,
@@ -2841,24 +3475,24 @@ class ModerationController:
             if not dom:
                 await self._safe_callback_reply(event, chat_id, "Домен уже в белом списке или не найден.")
                 return
-            self.storage.add_whitelist_domain(incident.chat_id, dom)
+            self.storage.add_whitelist_domain(0, dom)
             self.storage.remove_latest_strike(incident.chat_id, incident.user_id)
             self.storage.log_action(
                 incident.chat_id,
                 incident.user_id,
                 incident.category,
                 incident.matched_rule,
-                f"домен {dom} добавлен в белый список",
+                f"домен {dom} добавлен в общий белый список",
                 "editorial_whitelist",
             )
             action_logger.info(
-                "EDITORIAL_ACTION_WHITELIST incident_id=%s chat=%s domain=%s by_editor=%s",
+                "EDITORIAL_ACTION_WHITELIST incident_id=%s chat=%s domain=%s scope=global by_editor=%s",
                 incident_id,
                 incident.chat_id,
                 dom,
                 editor_id,
             )
-            status_line = f"🌐 Домен {dom} добавлен в белый список чата ({editor_name}, {ts_str})"
+            status_line = f"🌐 Домен {dom} добавлен в общий белый список всех чатов ({editor_name}, {ts_str})"
             await self._safe_callback_reply(
                 event,
                 chat_id,

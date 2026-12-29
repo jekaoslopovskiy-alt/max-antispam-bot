@@ -128,7 +128,7 @@ async def test_blocks_dm_and_group_commands_allows_editorial_only(tmp_path: Path
         await controller.process_message(
             bot, _fake_message(EDITORIAL_ID, 300, "ec-3", "/metrics 7"), timestamp_ms=1_002_100
         )
-        assert "Метрики антиспама" in bot.send_message.call_args.kwargs["text"]
+        assert "Отчёт и статистика" in bot.send_message.call_args.kwargs["text"]
 
         await controller.process_message(
             bot, _fake_message(EDITORIAL_ID, 300, "ec-4", "/cas add 777 злостный спамер"), timestamp_ms=1_002_200
@@ -293,7 +293,7 @@ async def test_incident_card_extended_buttons_and_control_panel(tmp_path: Path):
         panel_payloads = [btn.payload for row in panel_kb.payload.buttons for btn in row]
         assert "ctrl:mod:0" in panel_payloads
         assert "ctrl:chats:0" in panel_payloads
-        # Главное меню: по одной кнопке в ряд, без длинных обрезанных подписей
+        # Главное меню: строго по одной широкой кнопке в ряд (не обрезается на телефоне)
         assert all(len(row) == 1 for row in panel_kb.payload.buttons)
 
         # Переход в раздел «Модерация и правила» открывает переключатели политики
@@ -308,14 +308,19 @@ async def test_incident_card_extended_buttons_and_control_panel(tmp_path: Path):
         assert "ctrl:cyc_llm:0" in mod_payloads
         assert "ctrl:cyc_str:0" in mod_payloads
         assert "ctrl:panel:0" in mod_payloads
-        assert all(len(row) == 1 for row in mod_atts[0].payload.buttons)
+        # Все переключатели настроек — по одной кнопке в ряд, нижняя навигация — 2 короткие кнопки
+        assert all(len(row) == 1 for row in mod_atts[0].payload.buttons[:-1])
+        assert len(mod_atts[0].payload.buttons[-1]) == 2
+        for row in kb_att.payload.buttons:
+            if len(row) == 2:
+                assert all(len(btn.text) <= 13 for btn in row)
 
         # Клик по ctrl:open:<chat_id> открывает новое сообщение-пульт для конкретного чата
         cb_open = _fake_callback(EDITORIAL_ID, editor_id=300, payload=f"ctrl:open:{chat_id}")
         cb_open.bot = bot
         await controller.handle_callback(cb_open)
         cb_open.ack.assert_awaited_once()
-        assert str(chat_id) in bot.send_message.call_args.kwargs["text"]
+        assert "Автомобилисты | Иркутск" in bot.send_message.call_args.kwargs["text"]
 
         # Переключения настроек через кнопки пульта для конкретного чата
         for pl in (
@@ -475,7 +480,7 @@ async def test_marketplace_recommendation_with_reply_and_paid_ad_exemptions(tmp_
         cb_partners = _fake_callback(EDITORIAL_ID, editor_id=300, payload="ctrl:partners:0")
         cb_partners.bot = bot
         await controller.handle_callback(cb_partners)
-        assert "Разрешённая" in cb_partners.answer.call_args.kwargs["new_text"]
+        assert "Свои люди и оплаченная реклама" in cb_partners.answer.call_args.kwargs["new_text"]
     finally:
         storage.close()
 
@@ -592,3 +597,271 @@ async def test_forwarded_ads_text_links_channel_and_images_are_blocked(tmp_path:
         assert bot.delete_message.await_count == del_before
     finally:
         storage.close()
+
+
+def test_hard_spam_strike_counting_and_news_engagement_report(tmp_path: Path):
+    import time
+
+    cfg = AppConfig(
+        token="t",
+        news_source_channel_id=-100,
+        news_target_chat_ids=(-200,),
+        database_path=tmp_path / "eng_strikes.db",
+        media_backup_dir=tmp_path / "media",
+    )
+    storage = ModerationStorage(cfg.database_path, cfg)
+    try:
+        # 1. Подсчёт страйков по жёстким правилам спама (спорные правила не считаются)
+        storage.record_strike(-200, 777, "длинное", 24, rule="max_length")
+        storage.record_strike(-200, 777, "ссылка", 24, rule="disallowed_link")
+        storage.record_strike(-200, 777, "реклама 1", 24, rule="llm_text_ad")
+        storage.record_strike(-200, 777, "реклама 2", 24, rule="llm_vision_ad")
+        hard_rules = frozenset({"llm_text_ad", "llm_vision_ad", "hard_ad_pattern"})
+        assert storage.count_strikes_by_rules(-200, 777, hard_rules, 24) == 2
+
+        storage.record_strike(-200, 777, "реклама 3", 24, rule="hard_ad_pattern")
+        assert storage.count_strikes_by_rules(-200, 777, hard_rules, 24) == 3
+
+        # 2. Замер отклика на новости в окне 60 минут
+        now = time.time()
+        storage.upsert_channel_news_post(
+            message_id="n-1",
+            channel_id=-100,
+            published_at=now - 1800,
+            raw_text="Новый пост про пробки в Иркутске",
+            clean_text="Новый пост про пробки в Иркутске",
+            simhash="aaaaaaaaaaaaaaaa",
+            has_media=False,
+        )
+        storage.record_news_delivery("n-1", -100, -200, now - 1200)
+        assert storage.record_news_engagement_hit(-200, 11, now - 900) == 1
+        assert storage.record_news_engagement_hit(-200, 11, now - 800) == 1
+        assert storage.record_news_engagement_hit(-200, 22, now - 700) == 1
+
+        report = storage.get_quality_report(days=7)
+        eng = report["news_engagement"]
+        assert eng["total_deliveries"] == 1
+        assert eng["silent_count"] == 0
+        assert eng["top_posts"][0]["replies"] == 3
+        assert eng["top_posts"][0]["unique_users"] == 2
+    finally:
+        storage.close()
+
+def test_global_whitelist_backup_and_auto_learn(tmp_path: Path):
+    import sqlite3
+    import time
+
+    from bot.ml_engine import LocalMLEngine
+    from bot.storage import DEFAULT_GLOBAL_WHITELIST_DOMAINS
+
+    cfg = AppConfig(
+        token="test-token",
+        database_path=tmp_path / "auto6.db",
+        media_backup_dir=tmp_path / "media",
+    )
+    storage = ModerationStorage(cfg.database_path, cfg)
+    try:
+        # 1. Общий белый список засеян на chat_id=0 и валидирует кривые домены
+        wl = storage.list_whitelist_domains(-76169630317283)
+        for dom in ("2gis.ru", "ircity.ru", "youtube.com", "docs.cntd.ru"):
+            assert dom in DEFAULT_GLOBAL_WHITELIST_DOMAINS
+            assert dom in wl
+        assert not storage.add_whitelist_domain(0, "invalid domain")
+        assert not storage.add_whitelist_domain(0, "bad..ru")
+        assert storage.add_whitelist_domain(0, "example-global.ru")
+        assert "example-global.ru" in storage.list_whitelist_domains(-999)
+
+        # 2. Консистентный бэкап SQLite и ротация копий
+        backup_dir = tmp_path / "backups"
+        b1 = storage.backup_database(backup_dir, keep_last=2)
+        assert b1 is not None and b1.is_file()
+        chk = sqlite3.connect(str(b1))
+        try:
+            cnt = chk.execute("SELECT COUNT(*) FROM whitelist_domains").fetchone()[0]
+            assert cnt >= len(DEFAULT_GLOBAL_WHITELIST_DOMAINS)
+        finally:
+            chk.close()
+
+        # 3. Автоподтверждение старых pending-инцидентов только по безопасным правилам
+        now = time.time()
+        old_ts = now - 50 * 3600
+        id_safe = storage.create_incident(
+            chat_id=-200,
+            chat_title="Test",
+            user_id=10,
+            user_name="Spam",
+            username="spam",
+            original_message_id="m-safe",
+            text="Баннер автосервиса со скидкой 50%",
+            attachment_texts="",
+            markup_urls=(),
+            media_paths=(),
+            category="ad",
+            matched_rule="llm_vision_ad",
+            reason="реклама на фото",
+            image_phashes=("0123456789abcdef",),
+        )
+        id_unsafe = storage.create_incident(
+            chat_id=-200,
+            chat_title="Test",
+            user_id=11,
+            user_name="User",
+            username="user",
+            original_message_id="m-unsafe",
+            text="Ссылка на новость",
+            attachment_texts="",
+            markup_urls=(),
+            media_paths=(),
+            category="ad",
+            matched_rule="disallowed_link",
+            reason="ссылка",
+        )
+        id_recent = storage.create_incident(
+            chat_id=-200,
+            chat_title="Test",
+            user_id=12,
+            user_name="New",
+            username="new",
+            original_message_id="m-recent",
+            text="Свежая реклама на баннере",
+            attachment_texts="",
+            markup_urls=(),
+            media_paths=(),
+            category="ad",
+            matched_rule="llm_vision_ad",
+            reason="реклама на фото",
+        )
+        with storage._lock, storage._conn:
+            storage._conn.execute(
+                "UPDATE deleted_incidents SET created_at = ? WHERE id IN (?, ?)",
+                (old_ts, id_safe, id_unsafe),
+            )
+            storage._conn.execute(
+                "UPDATE deleted_incidents SET created_at = ? WHERE id = ?",
+                (now - 3600, id_recent),
+            )
+
+        confirmed = storage.auto_confirm_pending_incidents(min_age_hours=48.0, limit=10)
+        assert confirmed == 1
+        assert storage.get_incident(id_safe).status == "auto_confirmed"  # type: ignore[union-attr]
+        assert storage.get_incident(id_unsafe).status == "pending"  # type: ignore[union-attr]
+        assert storage.get_incident(id_recent).status == "pending"  # type: ignore[union-attr]
+
+        # Автоподтверждённые примеры не искажают человеческую статистику FPR
+        report = storage.get_quality_report(days=7)
+        assert report["fb_total"] == 0
+
+        # И корректно скармливаются в локальный ML с reviewer_id=0
+        all_fb = storage.get_all_feedback_examples(limit=50)
+        assert any(ex.reviewer_id == 0 and ex.incident_id == id_safe for ex in all_fb)
+        engine = LocalMLEngine()
+        engine.fit(all_fb)
+    finally:
+        storage.close()
+
+def test_editorial_ui_human_labels_and_keyboard_layout():
+    from bot.handlers import format_incident_card, format_quality_report
+    from bot.storage import DeletedIncident
+
+    kb = build_editorial_keyboard(42, chat_id=-76203331680995, domain_to_whitelist="example.ru")
+    row1 = kb.payload.buttons[0]
+    assert [b.text for b in row1] == ["✅ Спам", "↩️ Вернуть"]
+    assert [b.payload for b in row1] == ["mod:right:42", "mod:restore:42"]
+
+    inc = DeletedIncident(
+        id=42,
+        created_at=1_700_000_000.0,
+        chat_id=-76203331680995,
+        chat_title="Автомобилисты | Иркутск",
+        user_id=99,
+        user_name="Тест",
+        username="test_user",
+        original_message_id="m-42",
+        text="Реклама сервиса",
+        attachment_texts="",
+        markup_urls=(),
+        media_paths=(),
+        category="ad",
+        matched_rule="llm_text_ad",
+        reason="коммерческое предложение",
+        editorial_message_id=None,
+        status="pending",
+        reviewed_by=None,
+        image_phashes=(),
+        ocr_text="",
+    )
+    card = format_incident_card(inc)
+    assert "реклама в тексте (ИИ)" in card
+    assert "[ad/llm_text_ad]" not in card
+    assert "-76203331680995" not in card
+
+    rep_txt = format_quality_report(
+        {
+            "days": 7,
+            "deletions_total": 10,
+            "deletions_ad": 8,
+            "deletions_flood": 2,
+            "kicks": 1,
+            "top_rules": [("llm_text_ad", 5)],
+            "fb_total": 4,
+            "fb_block": 3,
+            "fb_allow": 1,
+            "precision": 0.75,
+            "fpr": 0.25,
+            "fp_by_rule": [("disallowed_link", 1)],
+            "llm_total": 10,
+            "llm_cache_hits": 2,
+            "llm_cache_rate": 0.2,
+            "llm_avg_latency_ms": 500,
+            "prompt_tokens": 1000,
+            "completion_tokens": 100,
+            "vision_calls": 2,
+            "cas_count": 5,
+            "phash_count": 12,
+        }
+    )
+    assert "реклама в тексте (ИИ): 5" in rep_txt
+    assert "внешняя ссылка: 1" in rep_txt
+    assert "Local CAS" not in rep_txt
+def test_dtp38_competitor_hard_block(tmp_path: Path):
+    """Канал-конкурент «ДТП 38» блокируется жёстко в тексте, обходах и скрытых ссылках."""
+    from bot.ad_filter import MessageSnapshot, check_ad
+    from bot.config import ChatPolicy
+
+    policy = ChatPolicy(
+        chat_id=-76203331680995,
+        allow_private_ads=True,
+        block_links=False,
+    )
+
+    blocked_cases = [
+        MessageSnapshot(
+            chat_id=policy.chat_id,
+            user_id=10,
+            message_id="dtp-1",
+            text="🛑 ДТП перед переездом в Шерагуле\nНа трассе Р-255 «Сибирь»\nПодписаться на ДТП 38",
+        ),
+        MessageSnapshot(chat_id=policy.chat_id, user_id=10, message_id="dtp-2", text="Смотри тут дтп38"),
+        MessageSnapshot(chat_id=policy.chat_id, user_id=10, message_id="dtp-3", text="канал dtp38"),
+        MessageSnapshot(chat_id=policy.chat_id, user_id=10, message_id="dtp-4", text="канал dtp_38"),
+        MessageSnapshot(chat_id=policy.chat_id, user_id=10, message_id="dtp-5", text="канал dтп 38"),
+        MessageSnapshot(
+            chat_id=policy.chat_id,
+            user_id=10,
+            message_id="dtp-6",
+            text="Смотрите видео",
+            markup_urls=("https://max.ru/dtp38",),
+        ),
+    ]
+    for snap in blocked_cases:
+        decision = check_ad(snap, policy)
+        assert decision.is_violation is True, f"Ожидалась блокировка для: {snap}"
+        assert decision.matched_rule == "competitor_channel", f"Неверное правило для {snap}: {decision}"
+
+    clean_snap = MessageSnapshot(
+        chat_id=policy.chat_id,
+        user_id=10,
+        message_id="dtp-clean",
+        text="ДТП перед переездом в Шерагуле на трассе Р-255",
+    )
+    assert check_ad(clean_snap, policy).is_violation is False

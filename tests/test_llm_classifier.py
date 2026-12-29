@@ -216,3 +216,11 @@ async def test_llm_receives_reply_and_recent_context_for_marketplace_recommendat
         assert "https://ozon.ru/t/12345" in user_text
     finally:
         storage.close()
+
+
+def test_llm_system_prompt_allows_forwarded_news_with_channel_footer():
+    from bot.llm_classifier import _build_system_prompt
+
+    prompt = _build_system_prompt(allow_private_ads=True)
+    assert "ПЕРЕСЛАННЫЕ НОВОСТИ" in prompt
+    assert "ДТП 38" in prompt

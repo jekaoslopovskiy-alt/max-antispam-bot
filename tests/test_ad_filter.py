@@ -156,3 +156,26 @@ def test_marketplace_links_allowed_for_recommendations_and_blocked_for_self_prom
     dec_off = check_ad(_msg("https://www.ozon.ru/product/123"), strict_policy)
     assert dec_off.is_violation
     assert dec_off.matched_rule == "disallowed_link"
+
+def test_hard_ad_patterns_require_context_and_glued_urls_split():
+    from bot.ad_filter import extract_urls
+
+    policy = _policy(block_links=False)
+    for benign in (
+        "вулкан эмоций, остановил гаишник и мы посмеялись",
+        "Закладки?",
+    ):
+        dec = check_ad(_msg(benign), policy)
+        assert not dec.is_violation, f"Ложное срабатывание hard_ad_pattern на: {benign}"
+
+    for spam in (
+        "Играй в казино вулкан онлайн, бонус на депозит",
+        "Срочно требуется работа закладчиком в городе",
+    ):
+        dec = check_ad(_msg(spam), policy)
+        assert dec.is_violation
+        assert dec.matched_rule == "hard_ad_pattern"
+
+    urls = extract_urls(_msg("https://a.ruhttps://b.ru"))
+    assert "https://a.ru" in urls
+    assert "https://b.ru" in urls

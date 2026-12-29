@@ -77,7 +77,7 @@ class FloodDetector:
 
         # 3. Избыточный CAPS LOCK
         letters = [ch for ch in cleaned if ch.isalpha()]
-        if len(letters) >= 20:
+        if len(letters) >= 45:
             upper_count = sum(1 for ch in letters if ch.isupper())
             caps_ratio = upper_count / len(letters)
             if caps_ratio >= policy.max_caps_ratio:
