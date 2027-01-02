@@ -639,6 +639,7 @@ class ModerationController:
         self._awaiting_ad_editor: dict[int, float] = {}
         self._ad_drafts: dict[str, dict[str, Any]] = {}
         self._warn_cooldown: dict[tuple[int, int], float] = {}
+        self._dm_pitch_cooldown: dict[tuple[int, int], float] = {}
         self._recent_editorial_cards: dict[tuple[int, int, str, str], float] = {}
         self.refresh_feedback_cache()
         self.config.media_backup_dir.mkdir(parents=True, exist_ok=True)
@@ -2006,6 +2007,28 @@ class ModerationController:
         )
 
         now_mono = time.monotonic()
+        if (
+            action_taken == "deleted"
+            and decision.category == "ad"
+            and decision.matched_rule != "competitor_channel"
+        ):
+            dm_key = (snapshot.chat_id, snapshot.user_id)
+            last_dm = self._dm_pitch_cooldown.get(dm_key, 0.0)
+            if now_mono - last_dm >= _WARN_COOLDOWN_SECONDS:
+                self._dm_pitch_cooldown[dm_key] = now_mono
+                dm_text = build_deletion_warning_text(
+                    decision,
+                    ad_contact=self.config.ad_contact,
+                )
+                try:
+                    await bot.send_message(user_id=snapshot.user_id, text=dm_text)
+                except Exception as dm_exc:
+                    logger.debug(
+                        "Не удалось отправить ЛС с тарифами пользователю %s: %s",
+                        snapshot.user_id,
+                        dm_exc,
+                    )
+
         if (policy.warn_in_chat or decision.matched_rule in SOFT_WARN_RULES) and action_taken == "deleted":
             warn_key = (snapshot.chat_id, snapshot.user_id)
             last_warn = self._warn_cooldown.get(warn_key, 0.0)
