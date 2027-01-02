@@ -197,6 +197,7 @@ class AppConfig:
     default_warn_in_chat: bool = False
     default_warn_autodelete_seconds: int = 15
     default_exempt_admins: bool = True
+    ad_contact: str = ""
     default_cross_chat_threshold: int = 2
     default_cross_chat_window_seconds: int = 900
     default_sandbox_hours: int = 24
@@ -352,6 +353,7 @@ class AppConfig:
                 os.getenv("DEFAULT_WARN_AUTODELETE_SECONDS"), 15
             ),
             default_exempt_admins=_parse_bool(os.getenv("DEFAULT_EXEMPT_ADMINS"), True),
+            ad_contact=os.getenv("AD_CONTACT", "").strip(),
             default_cross_chat_threshold=_parse_int(os.getenv("DEFAULT_CROSS_CHAT_THRESHOLD"), 2),
             default_cross_chat_window_seconds=_parse_int(
                 os.getenv("DEFAULT_CROSS_CHAT_WINDOW_SECONDS"), 900

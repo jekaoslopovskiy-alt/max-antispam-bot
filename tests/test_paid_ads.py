@@ -273,3 +273,39 @@ async def test_publish_all_chats_failed_does_not_burn_post(tmp_path: Path):
         assert reloaded.next_publish_at == pytest.approx(2800.0)
     finally:
         storage.close()
+
+
+def test_build_deletion_warning_text_variants():
+    from bot.ad_filter import ModerationDecision
+    from bot.handlers import build_deletion_warning_text
+
+    ad_dec = ModerationDecision(
+        is_violation=True,
+        category="ad",
+        matched_rule="hard_ad_pattern",
+        reason="признаки рекламы",
+    )
+    with_contact = build_deletion_warning_text(ad_dec, ad_contact="@apapore")
+    assert "600 ₽" in with_contact
+    assert "1 000 ₽" in with_contact
+    assert "4 000 ₽" in with_contact
+    assert "@apapore" in with_contact
+
+    without_contact = build_deletion_warning_text(ad_dec, ad_contact="")
+    assert "администратору чата" in without_contact
+
+    competitor = ModerationDecision(
+        is_violation=True,
+        category="ad",
+        matched_rule="competitor_channel",
+        reason="сторонний канал",
+    )
+    assert "600 ₽" not in build_deletion_warning_text(competitor, ad_contact="@apapore")
+
+    flood = ModerationDecision(
+        is_violation=True,
+        category="flood",
+        matched_rule="rate_limit",
+        reason="слишком частые сообщения",
+    )
+    assert "600 ₽" not in build_deletion_warning_text(flood, ad_contact="@apapore")

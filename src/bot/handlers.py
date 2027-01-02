@@ -313,6 +313,29 @@ def _human_rule_label(rule: str) -> str:
     return _RULE_LABELS.get(rule, rule)
 
 
+def build_deletion_warning_text(decision: ModerationDecision, ad_contact: str = "") -> str:
+    """Формирует уведомление в чат после удаления сообщения (для рекламы — с тарифами)."""
+    if decision.category == "ad" and decision.matched_rule != "competitor_channel":
+        contact = (ad_contact or "").strip()
+        contact_line = (
+            f"По заказу рекламы и оплате пишите напрямую: {contact}."
+            if contact
+            else "По заказу рекламы и оплате пишите администратору чата."
+        )
+        return (
+            f"Сообщение удалено автоматически ({decision.reason}).\n"
+            "Официальное размещение рекламы в чате: "
+            "пост — 600 ₽ · закреп 24 ч — 1 000 ₽ · закреп 48 ч — 1 500 ₽ · "
+            "пакет 12 постов — 4 000 ₽ (+ 2 закрепа — 5 000 ₽).\n"
+            f"{contact_line}\n"
+            "Если это ошибка, редакция проверит и восстановит сообщение."
+        )
+    return (
+        f"Сообщение удалено автоматически ({decision.reason}). "
+        "Если это ошибка, редакция проверит и восстановит его."
+    )
+
+
 def build_editorial_keyboard(
     incident_id: int,
     *,
@@ -1988,9 +2011,9 @@ class ModerationController:
             last_warn = self._warn_cooldown.get(warn_key, 0.0)
             if now_mono - last_warn >= _WARN_COOLDOWN_SECONDS:
                 self._warn_cooldown[warn_key] = now_mono
-                warn_text = (
-                    f"Сообщение удалено автоматически ({decision.reason}). "
-                    "Если это ошибка, редакция проверит и восстановит его."
+                warn_text = build_deletion_warning_text(
+                    decision,
+                    ad_contact=self.config.ad_contact,
                 )
                 asyncio.create_task(
                     self._send_temp_warning(
